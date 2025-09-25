@@ -22,3 +22,4 @@ src/karapace/version.py
 .hypothesis/
 .DS_Store
 *.coverage.*
+.vscode/settings.json
