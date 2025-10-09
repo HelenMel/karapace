@@ -1,0 +1,32 @@
+{
+    "users": [
+        {
+            "username": "fallback_admin",
+            "algorithm": "sha512",
+            "salt": "azuresalt",
+            "password_hash": "uofa7Uw+IolY0GDeCQApTVAUPlBthFYPFQ+QN+kKtXBzSwddiyLrNnIC2UQcA5X+hCL/mHNNqEMA30oIM4oqxA=="
+        }
+    ],
+    "permissions": [
+        {
+            "username": "fallback_admin",
+            "operation": "Write",
+            "resource": ".*"
+        }
+    ],
+    "oidc_role_mappings": [
+        {
+            "role": "SchemaRegistry.Reader",
+            "permissions": ["schema:read", "subject:read"]
+        },
+        {
+            "role": "SchemaRegistry.Contributor",
+            "permissions": ["schema:read", "schema:write", "subject:read", "subject:write"]
+        },
+        {
+            "role": "SchemaRegistry.Administrator",
+            "permissions": ["schema:read", "schema:write", "subject:read", "subject:write", "subject:delete", "config:read", "config:write"]
+        }
+    ]
+}
+

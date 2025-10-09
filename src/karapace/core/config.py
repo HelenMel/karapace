@@ -107,6 +107,10 @@ class Config(BaseSettings):
     sasl_plain_username: str | None = None
     sasl_plain_password: str | None = None
     sasl_oauth_token: str | None = None
+    sasl_oauthbearer_jwks_endpoint_url: str | None = None
+    sasl_oauthbearer_expected_issuer: str | None = None
+    sasl_oauthbearer_expected_audience: str | None = None
+    sasl_oauthbearer_roles_claim_path: str | None = None
     topic_name: str = DEFAULT_SCHEMA_TOPIC
     metadata_max_age_ms: int = 60000
     admin_metadata_max_age: int = 5
@@ -304,6 +308,17 @@ def validate_config(config: Config) -> None:
         raise InvalidConfiguration(
             "Using 'rest_authorization' requires configuration value for 'sasl_bootstrap_uri' to be set"
         )
+
+    # Validate OIDC configuration
+    if config.sasl_oauthbearer_jwks_endpoint_url is not None:
+        if not config.sasl_oauthbearer_expected_issuer:
+            raise InvalidConfiguration(
+                "Using 'sasl_oauthbearer_jwks_endpoint_url' requires 'sasl_oauthbearer_expected_issuer' to be set"
+            )
+        if not config.sasl_oauthbearer_expected_audience:
+            raise InvalidConfiguration(
+                "Using 'sasl_oauthbearer_jwks_endpoint_url' requires 'sasl_oauthbearer_expected_audience' to be set"
+            )
 
 
 def write_config(config_path: Path, custom_values: Config) -> None:
