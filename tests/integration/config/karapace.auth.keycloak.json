@@ -1,0 +1,40 @@
+{
+    "users": [
+        {
+            "username": "system_admin",
+            "algorithm": "scrypt",
+            "salt": "keycloaksalt",
+            "password_hash": "AG7+ttm/skHjqEZ90yzEkgjy75yaqoucNnQPIP2S++1rYOPXEtm4+AF7WdDGj+J0sIPFdYC9nXYsvkB1xYDYkw=="
+        }
+    ],
+    "permissions": [
+        {
+            "username": "system_admin",
+            "operation": "Write",
+            "resource": ".*"
+        }
+    ],
+    "oidc_role_mappings": [
+        {
+            "role": "karapace-schema-reader",
+            "permissions": ["schema:read"]
+        },
+        {
+            "role": "karapace-schema-writer",
+            "permissions": ["schema:read", "schema:write"]
+        },
+        {
+            "role": "karapace-subject-reader",
+            "permissions": ["subject:read"]
+        },
+        {
+            "role": "karapace-subject-manager",
+            "permissions": ["subject:read", "subject:write", "subject:delete"]
+        },
+        {
+            "role": "karapace-admin",
+            "permissions": ["schema:read", "schema:write", "subject:read", "subject:write", "subject:delete", "config:read", "config:write"]
+        }
+    ]
+}
+

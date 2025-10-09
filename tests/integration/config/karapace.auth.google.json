@@ -1,0 +1,32 @@
+{
+    "users": [
+        {
+            "username": "local_admin",
+            "algorithm": "scrypt",
+            "salt": "localsalt",
+            "password_hash": "AG7+ttm/skHjqEZ90yzEkgjy75yaqoucNnQPIP2S++1rYOPXEtm4+AF7WdDGj+J0sIPFdYC9nXYsvkB1xYDYkw=="
+        }
+    ],
+    "permissions": [
+        {
+            "username": "local_admin",
+            "operation": "Write",
+            "resource": ".*"
+        }
+    ],
+    "oidc_role_mappings": [
+        {
+            "role": "viewer",
+            "permissions": ["schema:read", "subject:read"]
+        },
+        {
+            "role": "editor",
+            "permissions": ["schema:read", "schema:write", "subject:read", "subject:write"]
+        },
+        {
+            "role": "owner",
+            "permissions": ["schema:read", "schema:write", "subject:read", "subject:write", "subject:delete", "config:read", "config:write"]
+        }
+    ]
+}
+
