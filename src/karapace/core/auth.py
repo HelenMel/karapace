@@ -93,9 +93,15 @@ class ACLEntryData(TypedDict):
     resource: str
 
 
-class AuthData(TypedDict):
+class OIDCRoleMappingData(TypedDict):
+    role: str
+    permissions: list[str]
+
+
+class AuthData(TypedDict, total=False):
     users: list[UserData]
     permissions: list[ACLEntryData]
+    oidc_role_mappings: list[OIDCRoleMappingData]
 
 
 class AuthenticateProtocol(Protocol):
@@ -152,10 +158,7 @@ class ACLAuthorizer(AuthorizeProtocol):
         self.permissions = permissions or []
 
     def get_user(self, username: str) -> User | None:
-        user = self.user_db.get(username)
-        if not user:
-            raise ValueError("No user found")
-        return user
+        return self.user_db.get(username)
 
     def _check_resources(self, resources: list[str], aclentry: ACLEntry) -> bool:
         for resource in resources:
@@ -210,6 +213,7 @@ class HTTPAuthorizer(ACLAuthorizer, AuthenticatorAndAuthorizer):
         self._auth_mtime: float = -1
         self._refresh_auth_task: asyncio.Task | None = None
         self._refresh_auth_awatch_stop_event = asyncio.Event()
+        self.oidc_role_mappings: dict[str, list[str]] = {}
 
     @property
     def authfile_last_modified(self) -> float:
@@ -250,6 +254,40 @@ class HTTPAuthorizer(ACLAuthorizer, AuthenticatorAndAuthorizer):
             self._refresh_auth_task.cancel()
             self._refresh_auth_task = None
 
+    def _validate_and_build_oidc_role_mappings(self, mappings: list[OIDCRoleMappingData]) -> dict[str, list[str]]:
+        """Validate OIDC role mappings and build a dict for easy lookup."""
+        result: dict[str, list[str]] = {}
+        for idx, mapping in enumerate(mappings):
+            if not isinstance(mapping, dict):
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx} must be a dictionary")
+            if "role" not in mapping:
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx} is missing 'role' field")
+            if "permissions" not in mapping:
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx} is missing 'permissions' field")
+            
+            role = mapping["role"]
+            permissions = mapping["permissions"]
+            
+            if not isinstance(role, str):
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx}: 'role' must be a string")
+            if not role:
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx}: 'role' cannot be empty")
+            if not isinstance(permissions, list):
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx}: 'permissions' must be a list")
+            if not permissions:
+                raise InvalidConfiguration(f"OIDC role mapping at index {idx}: 'permissions' cannot be empty")
+            for perm_idx, perm in enumerate(permissions):
+                if not isinstance(perm, str):
+                    raise InvalidConfiguration(
+                        f"OIDC role mapping at index {idx}: permission at index {perm_idx} must be a string"
+                    )
+            
+            if role in result:
+                raise InvalidConfiguration(f"OIDC role mapping: duplicate role '{role}'")
+            result[role] = permissions
+        
+        return result
+
     def _load_authfile(self) -> None:
         try:
             statinfo = os.stat(self._auth_filename)
@@ -263,23 +301,29 @@ class HTTPAuthorizer(ACLAuthorizer, AuthenticatorAndAuthorizer):
                         salt=user["salt"],
                         password_hash=user["password_hash"],
                     )
-                    for user in authdata["users"]
+                    for user in authdata.get("users", [])
                 }
                 permissions = [
                     ACLEntry(entry["username"], Operation(entry["operation"]), re.compile(entry["resource"]))
-                    for entry in authdata["permissions"]
+                    for entry in authdata.get("permissions", [])
                 ]
+                
+                # Load and validate OIDC role mappings if present
+                oidc_role_mappings: dict[str, list[str]] = {}
+                if "oidc_role_mappings" in authdata:
+                    oidc_role_mappings = self._validate_and_build_oidc_role_mappings(
+                        authdata["oidc_role_mappings"]
+                    )
+                
                 self.user_db = users
-                log.info(
-                    "Loaded schema registry users: %s",
-                    users,
-                )
                 self.permissions = permissions
-                log.info(
-                    "Loaded schema registry access control rules: %s",
-                    [(entry.username, entry.operation.value, entry.resource.pattern) for entry in permissions],
-                )
+                self.oidc_role_mappings = oidc_role_mappings
+                
+                log.info("Successfully loaded auth file with %d users, %d permissions, %d OIDC role mappings", 
+                         len(users), len(permissions), len(oidc_role_mappings))
             self._auth_mtime = statinfo.st_mtime
+        except InvalidConfiguration:
+            raise
         except Exception as ex:
             raise InvalidConfiguration("Failed to load auth file") from ex
 
@@ -290,6 +334,121 @@ class HTTPAuthorizer(ACLAuthorizer, AuthenticatorAndAuthorizer):
             raise AuthenticationError()
 
         return user
+
+
+class OIDCAuthorizer(AuthenticatorAndAuthorizer):
+    """OIDC-based authenticator and authorizer.
+    
+    This class provides authentication using OIDC tokens and authorization based on role mappings.
+    Role mappings are loaded from the auth file.
+    """
+    
+    def __init__(self, config: Config, auth_file: str | None = None) -> None:
+        """Initialize the OIDC authorizer.
+        
+        Args:
+            config: Karapace configuration containing OIDC settings
+            auth_file: Optional path to auth file containing OIDC role mappings
+        """
+        self.config = config
+        self.auth_file = auth_file
+        self._oidc_role_mappings: dict[str, list[str]] = {}
+        self._http_authorizer: HTTPAuthorizer | None = None
+        
+        # Load OIDC role mappings from auth file if provided
+        if auth_file:
+            self._http_authorizer = HTTPAuthorizer(auth_file)
+    
+    async def start(self, stats: StatsClient) -> None:
+        """Start the authorizer and load role mappings."""
+        if self._http_authorizer:
+            await self._http_authorizer.start(stats)
+            self._oidc_role_mappings = self._http_authorizer.oidc_role_mappings
+    
+    async def close(self) -> None:
+        """Close the authorizer and cleanup resources."""
+        if self._http_authorizer:
+            await self._http_authorizer.close()
+    
+    def authenticate(self, *, username: str, password: str) -> User | None:
+        """Authenticate a user using OIDC token.
+        
+        This is a placeholder implementation. Actual token validation will be added later.
+        
+        Args:
+            username: The username (subject) from the OIDC token
+            password: The OIDC token (JWT)
+        
+        Returns:
+            A User object representing the authenticated user, or None if authentication fails
+        """
+        # Placeholder: return a temporary User object for type-correctness
+        # Actual implementation will validate the JWT token and extract user information
+        return User(
+            username=username,
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash=""
+        )
+    
+    def get_user(self, username: str) -> User | None:
+        """Get a user by username.
+        
+        This is a placeholder implementation.
+        
+        Args:
+            username: The username to look up
+        
+        Returns:
+            A User object or None if not found
+        """
+        # Placeholder: return a temporary User object for type-correctness
+        return User(
+            username=username,
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash=""
+        )
+    
+    def check_authorization(self, user: User | None, operation: Operation, resource: str) -> bool:
+        """Check if a user is authorized to perform an operation on a resource.
+        
+        This is a placeholder implementation. Actual authorization logic will be added later.
+        
+        Args:
+            user: The user to check authorization for
+            operation: The operation to perform (Read or Write)
+            resource: The resource to access
+        
+        Returns:
+            True if authorized, False otherwise
+        """
+        # Placeholder: always return False until actual implementation
+        return False
+    
+    def check_authorization_any(self, user: User | None, operation: Operation, resources: list[str]) -> bool:
+        """Check if a user is authorized to perform an operation on any of the given resources.
+        
+        This is a placeholder implementation. Actual authorization logic will be added later.
+        
+        Args:
+            user: The user to check authorization for
+            operation: The operation to perform (Read or Write)
+            resources: The list of resources to check
+        
+        Returns:
+            True if authorized for at least one resource, False otherwise
+        """
+        # Placeholder: always return False until actual implementation
+        return False
+    
+    def get_oidc_role_mappings(self) -> dict[str, list[str]]:
+        """Get the OIDC role mappings loaded from the auth file.
+        
+        Returns:
+            A dictionary mapping role names to lists of permissions
+        """
+        return self._oidc_role_mappings
 
 
 def get_authorizer(

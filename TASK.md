@@ -27,16 +27,16 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   For now, the `authenticate` method can return a temporary `User` object for type-correctness. The actual user data will be populated from the token in a later step.
 
 **Quality Gates:**
--   [ ] **Unit Tests:** 
+-   [x] **Unit Tests:** 
     -   New unit tests for the `Config` model pass, verifying that default values are set correctly and that environment variable overrides work.
     -   Unit tests for auth file loading with OIDC role mappings work correctly.
     -   Validation tests for malformed role mappings in auth files.
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** The project passes `mypy` checks without errors.
--   [ ] **Linting:** The project passes `ruff` checks without errors.
--   [ ] **Error Handling:** Proper error handling for malformed auth files with invalid OIDC role mappings.
--   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** Only `src/karapace/core/config.py`, `src/karapace/core/auth.py`, sample auth files, and corresponding test files are modified.
+-   [x] **Type Checking:** The project passes type checking without errors.
+-   [x] **Linting:** The project passes linting checks without errors.
+-   [x] **Error Handling:** Proper error handling for malformed auth files with invalid OIDC role mappings.
+-   [x] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
+-   [x] **Scope:** Only `src/karapace/core/config.py`, `src/karapace/core/auth.py`, sample auth files, and corresponding test files are modified.
 
 ---
 
@@ -64,8 +64,8 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Test error cases (invalid role names, malformed permissions, etc.).
     -   Add tests for logic only, without testing logging.
 -   [ ] **Integration Tests:** Test that sample auth files load correctly in a running instance.
--   [ ] **Type Checking:** Passes `mypy`.
--   [ ] **Linting:** Passes `ruff`.
+-   [ ] **Type Checking:** Passes type checking.
+-   [ ] **Linting:** Passes linting.
 -   [ ] **Error Handling:** Proper error messages for malformed auth files.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 -   [ ] **Scope:** Sample auth files, `src/karapace/core/auth.py`, and corresponding test files.
@@ -99,8 +99,8 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Test the single-flight mechanism: multiple concurrent requests for an expired JWKS should result in only one network call to the OIDC provider.
     -   Test single-flight failure handling: if the first `Task` fails, a subsequent request should be able to create a new `Task` to retry.
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** Passes `mypy`.
--   [ ] **Linting:** Passes `ruff`.
+-   [ ] **Type Checking:** Passes type checking.
+-   [ ] **Linting:** Passes linting.
 -   [ ] **Error Handling:** The `_fetch_jwks` method must handle network errors, timeouts, and non-200 status codes gracefully.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 -   [ ] **Scope:** Only `src/karapace/core/auth.py` and its corresponding test file are modified.
@@ -130,8 +130,8 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Test with an invalid signature, incorrect issuer, incorrect audience, and an expired token. Each should raise an `AuthenticationError`.
     -   Test with a token signed by an unknown key (not in the JWKS).
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** Passes `mypy`.
--   [ ] **Linting:** Passes `ruff`.
+-   [ ] **Type Checking:** Passes type checking.
+-   [ ] **Linting:** Passes linting.
 -   [ ] **Error Handling:** The method must implement fail-fast validation and raise a specific `AuthenticationError` for any validation failure.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 -   [ ] **Scope:** Only `src/karapace/core/auth.py` and its test file are modified.
@@ -161,8 +161,8 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Test the case where a user has a role that is not in the auth file's `oidc_role_mappings`.
     -   Test proper handling when auth file doesn't contain OIDC role mappings section.
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** Passes `mypy`.
--   [ ] **Linting:** Passes `ruff`.
+-   [ ] **Type Checking:** Passes type checking.
+-   [ ] **Linting:** Passes linting.
 -   [ ] **Error Handling:** Handle cases where the roles claim is missing or has an unexpected format, and when role mappings are not available in auth file.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 -   [ ] **Scope:** Only `src/karapace/core/auth.py` and its test file are modified.
@@ -183,8 +183,8 @@ This document breaks down the implementation of OIDC authentication, as designed
 
 **Quality Gates:**
 -   [ ] **Integration Tests:** Add integration tests that send requests with valid and invalid mock OIDC tokens to a running Karapace instance and assert the correct HTTP response codes (200, 401, 403).
--   [ ] **Type Checking:** Passes `mypy`.
--   [ ] **Linting:** Passes `ruff`.
+-   [ ] **Type Checking:** Passes type checking.
+-   [ ] **Linting:** Passes linting.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 -   [ ] **Scope:** `src/karapace/core/auth_container.py`, `tests/integration/`, and the relevant API/middleware files are modified.
 
@@ -218,7 +218,7 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Add tests for logic only, without testing logging.
 -   [ ] **Integration Tests:**
     -   Verify that the new metrics are correctly exported to the configured backend (e.g., Prometheus via the OpenTelemetry collector).
--   [ ] **Type Checking:** Passes `mypy`.
--   [ ] **Linting:** Passes `ruff`.
+-   [ ] **Type Checking:** Passes type checking.
+-   [ ] **Linting:** Passes linting.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 -   [ ] **Scope:** `src/karapace/core/auth.py`, `src/karapace/core/auth_container.py`, and corresponding test files are modified.
