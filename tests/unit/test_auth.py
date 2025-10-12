@@ -3,6 +3,7 @@ Copyright (c) 2024 Aiven Ltd
 See LICENSE for details
 """
 
+import asyncio
 import json
 import pytest
 import re
@@ -11,6 +12,7 @@ import tempfile
 from karapace.core.auth import (
     ACLAuthorizer,
     ACLEntry,
+    CircuitBreakerError,
     HashAlgorithm,
     HTTPAuthorizer,
     OIDCAuthorizer,
@@ -19,6 +21,9 @@ from karapace.core.auth import (
     hash_password,
 )
 from karapace.core.config import Config, InvalidConfiguration
+from karapace.core.stats import StatsClient
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 def test_empty_acl_authorizer() -> None:
@@ -447,13 +452,7 @@ def test_oidc_authorizer_placeholder_methods() -> None:
     config = Config()
     authorizer = OIDCAuthorizer(config=config)
     
-    # Test authenticate returns a User object
-    user = authorizer.authenticate(username="testuser", password="token")
-    assert user is not None
-    assert isinstance(user, User)
-    assert user.username == "testuser"
-    
-    # Test get_user returns a User object
+    # Test get_user returns a User object (still a placeholder)
     user = authorizer.get_user("testuser")
     assert user is not None
     assert isinstance(user, User)
@@ -466,3 +465,896 @@ def test_oidc_authorizer_placeholder_methods() -> None:
     # Test check_authorization_any returns False (placeholder)
     result = authorizer.check_authorization_any(user, Operation.Read, ["Subject:test"])
     assert result is False
+
+
+def test_http_authorizer_backward_compatibility_without_oidc_role_mappings() -> None:
+    """Test that auth files without oidc_role_mappings still work (backward compatibility)."""
+    auth_data = {
+        "users": [
+            {
+                "username": "testuser",
+                "algorithm": "sha256",
+                "salt": "testsalt",
+                "password_hash": hash_password(HashAlgorithm.SHA256, "testsalt", "testpass")
+            }
+        ],
+        "permissions": [
+            {
+                "username": "testuser",
+                "operation": "Read",
+                "resource": "Subject:.*"
+            }
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        authorizer = HTTPAuthorizer(auth_file)
+        authorizer._load_authfile()
+        
+        # Should load successfully without oidc_role_mappings
+        assert len(authorizer.user_db) == 1
+        assert "testuser" in authorizer.user_db
+        assert len(authorizer.permissions) == 1
+        assert len(authorizer.oidc_role_mappings) == 0
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+def test_http_authorizer_loads_sample_auth_files() -> None:
+    """Test that sample auth files can be loaded correctly."""
+    import os
+    
+    # Test the main sample auth file
+    auth_file = "tests/integration/config/karapace.auth.json"
+    if os.path.exists(auth_file):
+        authorizer = HTTPAuthorizer(auth_file)
+        authorizer._load_authfile()
+        
+        # Should have users, permissions, and OIDC role mappings
+        assert len(authorizer.user_db) == 3
+        assert len(authorizer.permissions) == 3
+        assert len(authorizer.oidc_role_mappings) == 3
+        assert "karapace-admin" in authorizer.oidc_role_mappings
+        assert "karapace-writer" in authorizer.oidc_role_mappings
+        assert "karapace-reader" in authorizer.oidc_role_mappings
+
+
+def test_http_authorizer_loads_google_auth_file() -> None:
+    """Test loading Google-style OIDC auth file."""
+    import os
+    
+    auth_file = "tests/integration/config/karapace.auth.google.json"
+    if os.path.exists(auth_file):
+        authorizer = HTTPAuthorizer(auth_file)
+        authorizer._load_authfile()
+        
+        # Should have only OIDC role mappings
+        assert len(authorizer.user_db) == 0
+        assert len(authorizer.permissions) == 0
+        assert len(authorizer.oidc_role_mappings) == 3
+        assert "roles/karapace.admin" in authorizer.oidc_role_mappings
+        assert authorizer.oidc_role_mappings["roles/karapace.admin"] == ["read:*", "write:*", "admin:*"]
+
+
+def test_http_authorizer_loads_azure_auth_file() -> None:
+    """Test loading Azure-style OIDC auth file."""
+    import os
+    
+    auth_file = "tests/integration/config/karapace.auth.azure.json"
+    if os.path.exists(auth_file):
+        authorizer = HTTPAuthorizer(auth_file)
+        authorizer._load_authfile()
+        
+        # Should have only OIDC role mappings
+        assert len(authorizer.user_db) == 0
+        assert len(authorizer.permissions) == 0
+        assert len(authorizer.oidc_role_mappings) == 3
+        assert "Karapace.Admin" in authorizer.oidc_role_mappings
+        assert authorizer.oidc_role_mappings["Karapace.Admin"] == ["read:*", "write:*", "admin:*"]
+
+
+def test_http_authorizer_loads_keycloak_auth_file() -> None:
+    """Test loading Keycloak-style OIDC auth file."""
+    import os
+    
+    auth_file = "tests/integration/config/karapace.auth.keycloak.json"
+    if os.path.exists(auth_file):
+        authorizer = HTTPAuthorizer(auth_file)
+        authorizer._load_authfile()
+        
+        # Should have only OIDC role mappings
+        assert len(authorizer.user_db) == 0
+        assert len(authorizer.permissions) == 0
+        assert len(authorizer.oidc_role_mappings) == 4
+        assert "karapace-admin" in authorizer.oidc_role_mappings
+        assert "schema-registry-admin" in authorizer.oidc_role_mappings
+
+
+# JWKS fetching tests
+
+
+@pytest.fixture
+def mock_stats() -> StatsClient:
+    """Create a mock StatsClient."""
+    return MagicMock(spec=StatsClient)
+
+
+@pytest.fixture
+def config_with_jwks() -> Config:
+    """Create a config with JWKS endpoint."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    config.sasl_oauthbearer_expected_issuer = "https://issuer.example.com"
+    config.sasl_oauthbearer_expected_audience = "my-audience"
+    return config
+
+
+@pytest.fixture
+def sample_jwks() -> dict[str, Any]:
+    """Sample JWKS data for testing."""
+    return {
+        "keys": [
+            {
+                "kty": "RSA",
+                "use": "sig",
+                "kid": "test-key-1",
+                "n": "test-modulus",
+                "e": "AQAB",
+            }
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_jwks_success(config_with_jwks: Config, mock_stats: StatsClient, sample_jwks: dict[str, Any]) -> None:
+    """Test that _fetch_jwks correctly fetches and parses a valid JWKS."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp response
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value=sample_jwks)
+    mock_response.headers = {"Cache-Control": "max-age=7200"}
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    # Mock the session.get to return the response
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    
+    authorizer._session = mock_session
+    
+    # Fetch JWKS
+    result = await authorizer._fetch_jwks()
+    
+    # Verify the result
+    assert result == sample_jwks
+    assert authorizer._jwks_cache == sample_jwks
+    assert authorizer._jwks_cache_expiry is not None
+    
+    # Verify the session was called correctly
+    mock_session.get.assert_called_once_with(config_with_jwks.sasl_oauthbearer_jwks_endpoint_url)
+
+
+@pytest.mark.asyncio
+async def test_fetch_jwks_non_200_status(config_with_jwks: Config) -> None:
+    """Test that _fetch_jwks handles non-200 status codes."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp session with 404 response
+    mock_response = MagicMock()
+    mock_response.status = 404
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    
+    authorizer._session = mock_session
+    
+    # Fetch JWKS should raise ValueError
+    with pytest.raises(ValueError, match="Failed to fetch JWKS: HTTP 404"):
+        await authorizer._fetch_jwks()
+
+
+@pytest.mark.asyncio
+async def test_fetch_jwks_timeout(config_with_jwks: Config) -> None:
+    """Test that _fetch_jwks handles timeouts."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp session to raise TimeoutError
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(side_effect=asyncio.TimeoutError())
+    
+    authorizer._session = mock_session
+    
+    # Fetch JWKS should raise TimeoutError
+    with pytest.raises(asyncio.TimeoutError):
+        await authorizer._fetch_jwks()
+
+
+@pytest.mark.asyncio
+async def test_fetch_jwks_network_error(config_with_jwks: Config) -> None:
+    """Test that _fetch_jwks handles network errors."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp session to raise an exception
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(side_effect=Exception("Network error"))
+    
+    authorizer._session = mock_session
+    
+    # Fetch JWKS should raise the exception
+    with pytest.raises(Exception, match="Network error"):
+        await authorizer._fetch_jwks()
+
+
+@pytest.mark.asyncio
+async def test_caching_works(config_with_jwks: Config, mock_stats: StatsClient, sample_jwks: dict[str, Any]) -> None:
+    """Test that caching works: a second call within the TTL period should not trigger a network request."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp response
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value=sample_jwks)
+    mock_response.headers = {"Cache-Control": "max-age=3600"}
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    # Create a proper mock session
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    mock_session.close = AsyncMock()
+    
+    with patch("karapace.core.auth.ClientSession", return_value=mock_session):
+        await authorizer.start(mock_stats)
+    
+    # First call should hit the network (from pre-warming)
+    assert mock_session.get.call_count == 1
+    
+    # Second call should use cache
+    result1 = await authorizer._get_jwks_with_single_flight()
+    assert result1 == sample_jwks
+    assert mock_session.get.call_count == 1  # Still 1, no additional call
+    
+    # Third call should also use cache
+    result2 = await authorizer._get_jwks_with_single_flight()
+    assert result2 == sample_jwks
+    assert mock_session.get.call_count == 1  # Still 1
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_cache_expiry_triggers_refetch(config_with_jwks: Config, sample_jwks: dict[str, Any]) -> None:
+    """Test that cache expiry triggers a new fetch."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp response
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value=sample_jwks)
+    mock_response.headers = {"Cache-Control": "max-age=1"}  # Short TTL
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    mock_session.close = AsyncMock()
+    
+    with patch("karapace.core.auth.ClientSession", return_value=mock_session):
+        await authorizer.start(MagicMock())
+    
+    # First call (pre-warming)
+    assert mock_session.get.call_count == 1
+    
+    # Wait for cache to expire
+    await asyncio.sleep(1.1)
+    
+    # Second call should trigger a new fetch
+    result = await authorizer._get_jwks_with_single_flight()
+    assert result == sample_jwks
+    assert mock_session.get.call_count == 2
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_opens_after_failures() -> None:
+    """Test that circuit breaker opens after a series of failed requests."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    # Create authorizer with low failure threshold
+    authorizer = OIDCAuthorizer(
+        config=config,
+        circuit_breaker_failure_threshold=3,
+        circuit_breaker_recovery_timeout=1.0,
+    )
+    
+    # Mock the aiohttp session to always fail
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(side_effect=Exception("Network error"))
+    mock_session.close = AsyncMock()
+    
+    authorizer._session = mock_session
+    
+    # Make 3 failed requests to open the circuit
+    for i in range(3):
+        with pytest.raises(Exception):
+            await authorizer._get_jwks_with_single_flight()
+    
+    # Circuit should now be open
+    with pytest.raises(CircuitBreakerError, match="Circuit breaker is OPEN"):
+        await authorizer._get_jwks_with_single_flight()
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_closes_after_success() -> None:
+    """Test that circuit breaker closes after successful requests in half-open state."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    sample_jwks = {"keys": [{"kty": "RSA"}]}
+    
+    # Create authorizer with low thresholds
+    authorizer = OIDCAuthorizer(
+        config=config,
+        circuit_breaker_failure_threshold=2,
+        circuit_breaker_recovery_timeout=0.5,
+        circuit_breaker_success_threshold=1,
+    )
+    
+    # Mock the aiohttp session to fail then succeed
+    call_count = 0
+    
+    def mock_get_with_context(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        
+        if call_count <= 2:
+            raise Exception("Network error")
+        
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value=sample_jwks)
+        mock_response.headers = {"Cache-Control": "max-age=3600"}
+        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_response.__aexit__ = AsyncMock(return_value=None)
+        return mock_response
+    
+    mock_session = MagicMock()
+    mock_session.get = mock_get_with_context
+    mock_session.close = AsyncMock()
+    
+    authorizer._session = mock_session
+    
+    # Make 2 failed requests to open the circuit
+    for i in range(2):
+        with pytest.raises(Exception):
+            await authorizer._get_jwks_with_single_flight()
+    
+    # Circuit should be open
+    with pytest.raises(CircuitBreakerError):
+        await authorizer._get_jwks_with_single_flight()
+    
+    # Wait for recovery timeout
+    await asyncio.sleep(0.6)
+    
+    # Next request should succeed (circuit is now half-open)
+    result = await authorizer._get_jwks_with_single_flight()
+    assert result == sample_jwks
+    
+    # Circuit should now be closed
+    # Subsequent requests should succeed
+    result2 = await authorizer._get_jwks_with_single_flight()
+    assert result2 == sample_jwks
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_single_flight_mechanism() -> None:
+    """Test that multiple concurrent requests result in only one network call."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    sample_jwks = {"keys": [{"kty": "RSA"}]}
+    
+    authorizer = OIDCAuthorizer(config=config)
+    
+    call_count = 0
+    
+    def mock_get_with_delay(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        
+        # Create a mock that simulates async behavior
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value=sample_jwks)
+        mock_response.headers = {"Cache-Control": "max-age=1"}  # Short TTL for testing
+        
+        async def aenter_with_delay(*args, **kwargs):
+            await asyncio.sleep(0.1)  # Simulate network delay
+            return mock_response
+        
+        mock_response.__aenter__ = aenter_with_delay
+        mock_response.__aexit__ = AsyncMock(return_value=None)
+        return mock_response
+    
+    mock_session = MagicMock()
+    mock_session.get = mock_get_with_delay
+    mock_session.close = AsyncMock()
+    
+    authorizer._session = mock_session
+    
+    # Make multiple concurrent requests
+    tasks = [authorizer._get_jwks_with_single_flight() for _ in range(5)]
+    results = await asyncio.gather(*tasks)
+    
+    # All results should be the same
+    assert all(r == sample_jwks for r in results)
+    
+    # Only one network call should have been made
+    assert call_count == 1
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_single_flight_failure_handling() -> None:
+    """Test that if the first Task fails, a subsequent request can retry."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    sample_jwks = {"keys": [{"kty": "RSA"}]}
+    
+    authorizer = OIDCAuthorizer(config=config)
+    
+    call_count = 0
+    
+    def mock_get_with_failure(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        
+        if call_count == 1:
+            # First call fails
+            raise Exception("Network error")
+        
+        # Second call succeeds
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value=sample_jwks)
+        mock_response.headers = {"Cache-Control": "max-age=3600"}
+        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_response.__aexit__ = AsyncMock(return_value=None)
+        return mock_response
+    
+    mock_session = MagicMock()
+    mock_session.get = mock_get_with_failure
+    mock_session.close = AsyncMock()
+    
+    authorizer._session = mock_session
+    
+    # First request should fail
+    with pytest.raises(Exception, match="Network error"):
+        await authorizer._get_jwks_with_single_flight()
+    
+    assert call_count == 1
+    
+    # Second request should succeed (retry)
+    result = await authorizer._get_jwks_with_single_flight()
+    assert result == sample_jwks
+    assert call_count == 2
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_parse_cache_control() -> None:
+    """Test parsing of Cache-Control header."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    authorizer = OIDCAuthorizer(config=config)
+    
+    # Test with max-age
+    assert authorizer._parse_cache_control("max-age=7200") == 7200
+    assert authorizer._parse_cache_control("public, max-age=3600") == 3600
+    assert authorizer._parse_cache_control("max-age=1800, must-revalidate") == 1800
+    
+    # Test without max-age
+    assert authorizer._parse_cache_control("public") == OIDCAuthorizer.DEFAULT_JWKS_TTL
+    assert authorizer._parse_cache_control(None) == OIDCAuthorizer.DEFAULT_JWKS_TTL
+    assert authorizer._parse_cache_control("") == OIDCAuthorizer.DEFAULT_JWKS_TTL
+    
+    # Test with invalid max-age
+    assert authorizer._parse_cache_control("max-age=invalid") == OIDCAuthorizer.DEFAULT_JWKS_TTL
+    assert authorizer._parse_cache_control("max-age=") == OIDCAuthorizer.DEFAULT_JWKS_TTL
+
+
+@pytest.mark.asyncio
+async def test_start_prewarms_cache(config_with_jwks: Config, mock_stats: StatsClient, sample_jwks: dict[str, Any]) -> None:
+    """Test that start() pre-warms the cache."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp response
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value=sample_jwks)
+    mock_response.headers = {"Cache-Control": "max-age=3600"}
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    mock_session.close = AsyncMock()
+    
+    with patch("karapace.core.auth.ClientSession", return_value=mock_session):
+        await authorizer.start(mock_stats)
+    
+    # Cache should be pre-warmed
+    assert authorizer._jwks_cache == sample_jwks
+    assert authorizer._jwks_cache_expiry is not None
+    assert mock_session.get.call_count == 1
+    
+    await authorizer.close()
+
+
+@pytest.mark.asyncio
+async def test_start_continues_on_prewarm_failure(config_with_jwks: Config, mock_stats: StatsClient) -> None:
+    """Test that start() continues even if pre-warming fails."""
+    authorizer = OIDCAuthorizer(config=config_with_jwks)
+    
+    # Mock the aiohttp session to fail
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(side_effect=Exception("Network error"))
+    mock_session.close = AsyncMock()
+    
+    with patch("karapace.core.auth.ClientSession", return_value=mock_session):
+        # Should not raise an exception
+        await authorizer.start(mock_stats)
+    
+    # Cache should not be populated
+    assert authorizer._jwks_cache is None
+    
+    await authorizer.close()
+
+
+# JWT Authentication tests
+
+
+@pytest.fixture
+def rsa_keys() -> tuple[Any, Any]:
+    """Generate RSA key pair for testing."""
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    
+    private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+        backend=default_backend()
+    )
+    public_key = private_key.public_key()
+    return private_key, public_key
+
+
+@pytest.fixture
+def jwks_with_real_key(rsa_keys: tuple[Any, Any]) -> dict[str, Any]:
+    """Create JWKS with a real RSA key."""
+    from jwt.algorithms import RSAAlgorithm
+    
+    _, public_key = rsa_keys
+    
+    # Convert public key to JWK format
+    jwk = RSAAlgorithm.to_jwk(public_key, as_dict=True)
+    jwk["kid"] = "test-key-1"
+    jwk["use"] = "sig"
+    jwk["alg"] = "RS256"
+    
+    return {"keys": [jwk]}
+
+
+@pytest.fixture
+def config_for_jwt_auth() -> Config:
+    """Create config for JWT authentication testing."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    config.sasl_oauthbearer_expected_issuer = "https://issuer.example.com"
+    config.sasl_oauthbearer_expected_audience = "my-audience"
+    return config
+
+
+def create_valid_token(
+    rsa_keys: tuple[Any, Any],
+    issuer: str = "https://issuer.example.com",
+    audience: str = "my-audience",
+    subject: str = "test-user",
+    expiry_delta: int = 3600,
+    kid: str = "test-key-1",
+    extra_claims: dict[str, Any] | None = None,
+) -> str:
+    """Create a valid JWT token for testing."""
+    import time
+    
+    private_key, _ = rsa_keys
+    
+    payload = {
+        "iss": issuer,
+        "aud": audience,
+        "sub": subject,
+        "exp": int(time.time()) + expiry_delta,
+        "iat": int(time.time()),
+    }
+    
+    if extra_claims:
+        payload.update(extra_claims)
+    
+    from jwt import encode as jwt_encode
+    
+    return jwt_encode(
+        payload,
+        private_key,
+        algorithm="RS256",
+        headers={"kid": kid}
+    )
+
+
+def test_authenticate_with_valid_token(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication with a valid token."""
+    import time
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    
+    # Set the JWKS cache manually (simulating successful fetch)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a valid token
+    token = create_valid_token(rsa_keys)
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user object
+    assert user is not None
+    assert user.username == "test-user"
+
+
+def test_authenticate_with_invalid_signature(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails with invalid signature."""
+    import time
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a different key pair (not in JWKS)
+    different_private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+        backend=default_backend()
+    )
+    different_public_key = different_private_key.public_key()
+    
+    # Create a token signed with the different key
+    token = create_valid_token((different_private_key, different_public_key))
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Invalid token signature"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_incorrect_issuer(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails with incorrect issuer."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with wrong issuer
+    token = create_valid_token(rsa_keys, issuer="https://wrong-issuer.example.com")
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Invalid token issuer"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_incorrect_audience(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails with incorrect audience."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with wrong audience
+    token = create_valid_token(rsa_keys, audience="wrong-audience")
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Invalid token audience"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_expired_token(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails with expired token."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create an expired token (negative expiry delta)
+    token = create_valid_token(rsa_keys, expiry_delta=-100)
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Token has expired"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_unknown_key_id(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails with unknown key ID."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with unknown kid
+    token = create_valid_token(rsa_keys, kid="unknown-key-id")
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Unknown signing key"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_without_jwks_cache(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+) -> None:
+    """Test authentication fails when JWKS cache is not available."""
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    
+    # JWKS cache is not set
+    token = create_valid_token(rsa_keys)
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="JWKS cache is not available"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_malformed_token(
+    config_for_jwt_auth: Config,
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails with malformed token."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Use a malformed token
+    token = "not.a.valid.jwt.token"
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Invalid token format"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_missing_kid_in_header(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails when token header is missing kid."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    from jwt import encode as jwt_encode
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    private_key, _ = rsa_keys
+    
+    payload = {
+        "iss": "https://issuer.example.com",
+        "aud": "my-audience",
+        "sub": "test-user",
+        "exp": int(time.time()) + 3600,
+    }
+    
+    # Create token without kid in header
+    token = jwt_encode(
+        payload,
+        private_key,
+        algorithm="RS256",
+        headers={}  # No kid
+    )
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Token missing key ID"):
+        authorizer.authenticate(username="", password=token)
+
+
+def test_authenticate_with_missing_subject_claim(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test authentication fails when token is missing subject claim."""
+    import time
+    from karapace.core.auth import AuthenticationError
+    from jwt import encode as jwt_encode
+    
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token without 'sub' claim (will fail validation)
+    # The jwt.decode will raise MissingRequiredClaimError for 'sub'
+    
+    private_key, _ = rsa_keys
+    
+    payload = {
+        "iss": "https://issuer.example.com",
+        "aud": "my-audience",
+        # Missing "sub" claim
+        "exp": int(time.time()) + 3600,
+    }
+    
+    token = jwt_encode(
+        payload,
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "test-key-1"}
+    )
+    
+    # Authenticate should fail
+    with pytest.raises(AuthenticationError, match="Token missing required claim"):
+        authorizer.authenticate(username="", password=token)

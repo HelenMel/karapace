@@ -1,0 +1,22 @@
+{
+    "users": [],
+    "permissions": [],
+    "oidc_role_mappings": [
+        {
+            "role": "karapace-admin",
+            "permissions": ["read:*", "write:*", "admin:*"]
+        },
+        {
+            "role": "karapace-writer",
+            "permissions": ["read:*", "write:*"]
+        },
+        {
+            "role": "karapace-reader",
+            "permissions": ["read:*"]
+        },
+        {
+            "role": "schema-registry-admin",
+            "permissions": ["admin:schema-registry"]
+        }
+    ]
+}

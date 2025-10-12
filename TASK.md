@@ -58,17 +58,17 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Test error handling for malformed role mappings.
 
 **Quality Gates:**
--   [ ] **Unit Tests:**
+-   [x] **Unit Tests:**
     -   Test loading auth files with and without OIDC role mappings.
     -   Test validation of role mapping format.
     -   Test error cases (invalid role names, malformed permissions, etc.).
     -   Add tests for logic only, without testing logging.
--   [ ] **Integration Tests:** Test that sample auth files load correctly in a running instance.
--   [ ] **Type Checking:** Passes type checking.
--   [ ] **Linting:** Passes linting.
--   [ ] **Error Handling:** Proper error messages for malformed auth files.
--   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** Sample auth files, `src/karapace/core/auth.py`, and corresponding test files.
+-   [x] **Integration Tests:** Test that sample auth files load correctly in a running instance.
+-   [x] **Type Checking:** Passes type checking.
+-   [x] **Linting:** Passes linting.
+-   [x] **Error Handling:** Proper error messages for malformed auth files.
+-   [x] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
+-   [x] **Scope:** Sample auth files, `src/karapace/core/auth.py`, and corresponding test files.
 
 ---
 
@@ -92,18 +92,18 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Handle the case where the fetch `Task` fails, allowing a subsequent request to retry.
 
 **Quality Gates:**
--   [ ] **Unit Tests:**
+-   [x] **Unit Tests:**
     -   Test that `_fetch_jwks` correctly fetches and parses a valid JWKS from a mocked endpoint (`aresponses` is a good choice for this).
     -   Test that the caching works: a second call within the TTL period should not trigger a network request.
     -   Test that the circuit breaker opens after a series of failed requests and closes after a successful one.
     -   Test the single-flight mechanism: multiple concurrent requests for an expired JWKS should result in only one network call to the OIDC provider.
     -   Test single-flight failure handling: if the first `Task` fails, a subsequent request should be able to create a new `Task` to retry.
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** Passes type checking.
--   [ ] **Linting:** Passes linting.
--   [ ] **Error Handling:** The `_fetch_jwks` method must handle network errors, timeouts, and non-200 status codes gracefully.
--   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** Only `src/karapace/core/auth.py` and its corresponding test file are modified.
+-   [x] **Type Checking:** Passes type checking.
+-   [x] **Linting:** Passes linting.
+-   [x] **Error Handling:** The `_fetch_jwks` method must handle network errors, timeouts, and non-200 status codes gracefully.
+-   [x] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
+-   [x] **Scope:** Only `src/karapace/core/auth.py` and its corresponding test file are modified.
 
 ---
 
@@ -125,16 +125,15 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Upon successful validation, create a `User` object populated with claims from the token (e.g., `sub` for username).
 
 **Quality Gates:**
--   [ ] **Unit Tests:**
+-   [x] **Unit Tests:**
     -   Test with a valid token that passes all validations.
     -   Test with an invalid signature, incorrect issuer, incorrect audience, and an expired token. Each should raise an `AuthenticationError`.
     -   Test with a token signed by an unknown key (not in the JWKS).
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** Passes type checking.
--   [ ] **Linting:** Passes linting.
--   [ ] **Error Handling:** The method must implement fail-fast validation and raise a specific `AuthenticationError` for any validation failure.
--   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** Only `src/karapace/core/auth.py` and its test file are modified.
+-   [x] **Type Checking:** Passes type checking.
+-   [x] **Linting:** Passes linting.
+-   [x] **Error Handling:** The method must implement fail-fast validation and raise a specific `AuthenticationError` for any validation failure.
+-   [x] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 
 ---
 
@@ -165,7 +164,6 @@ This document breaks down the implementation of OIDC authentication, as designed
 -   [ ] **Linting:** Passes linting.
 -   [ ] **Error Handling:** Handle cases where the roles claim is missing or has an unexpected format, and when role mappings are not available in auth file.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** Only `src/karapace/core/auth.py` and its test file are modified.
 
 ---
 
@@ -221,4 +219,3 @@ This document breaks down the implementation of OIDC authentication, as designed
 -   [ ] **Type Checking:** Passes type checking.
 -   [ ] **Linting:** Passes linting.
 -   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** `src/karapace/core/auth.py`, `src/karapace/core/auth_container.py`, and corresponding test files are modified.

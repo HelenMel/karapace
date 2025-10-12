@@ -5,14 +5,25 @@ See LICENSE for details
 
 from __future__ import annotations
 
+from aiohttp import ClientSession, ClientTimeout
 from base64 import b64encode
 from dataclasses import dataclass, field
 from enum import Enum, unique
 from hmac import compare_digest
+from jwt import PyJWKSet, decode as jwt_decode, get_unverified_header
+from jwt.exceptions import (
+    DecodeError,
+    ExpiredSignatureError,
+    InvalidAudienceError,
+    InvalidIssuerError,
+    InvalidSignatureError,
+    InvalidTokenError,
+    MissingRequiredClaimError,
+)
 from karapace.core.config import Config, InvalidConfiguration
 from karapace.core.stats import StatsClient
 from karapace.core.utils import json_decode, json_encode
-from typing import Protocol
+from typing import Any, Protocol
 from typing_extensions import override, TypedDict
 from watchfiles import awatch, Change
 
@@ -25,6 +36,7 @@ import os
 import re
 import secrets
 import sys
+import time
 
 log = logging.getLogger(__name__)
 
@@ -336,6 +348,93 @@ class HTTPAuthorizer(ACLAuthorizer, AuthenticatorAndAuthorizer):
         return user
 
 
+class CircuitBreakerError(Exception):
+    """Raised when circuit breaker is open."""
+    pass
+
+
+class CircuitBreaker:
+    """Simple circuit breaker implementation.
+    
+    The circuit breaker has three states:
+    - CLOSED: Normal operation, requests pass through
+    - OPEN: Too many failures, requests are blocked
+    - HALF_OPEN: Testing if service recovered, allows limited requests
+    """
+    
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout: float = 60.0,
+        success_threshold: int = 2,
+    ) -> None:
+        """Initialize circuit breaker.
+        
+        Args:
+            failure_threshold: Number of failures before opening the circuit
+            recovery_timeout: Time in seconds before attempting recovery
+            success_threshold: Number of successes in half-open state to close circuit
+        """
+        self._failure_threshold = failure_threshold
+        self._recovery_timeout = recovery_timeout
+        self._success_threshold = success_threshold
+        self._failure_count = 0
+        self._success_count = 0
+        self._last_failure_time: float | None = None
+        self._state = "CLOSED"  # CLOSED, OPEN, HALF_OPEN
+        self._lock = asyncio.Lock()
+    
+    async def call(self, func: Any, *args: Any, **kwargs: Any) -> Any:
+        """Execute function with circuit breaker protection."""
+        async with self._lock:
+            if self._state == "OPEN":
+                if (
+                    self._last_failure_time is not None
+                    and time.time() - self._last_failure_time >= self._recovery_timeout
+                ):
+                    log.info("Circuit breaker transitioning from OPEN to HALF_OPEN")
+                    self._state = "HALF_OPEN"
+                    self._success_count = 0
+                else:
+                    raise CircuitBreakerError("Circuit breaker is OPEN")
+        
+        try:
+            result = await func(*args, **kwargs)
+            await self._on_success()
+            return result
+        except Exception:
+            await self._on_failure()
+            raise
+    
+    async def _on_success(self) -> None:
+        """Handle successful call."""
+        async with self._lock:
+            self._failure_count = 0
+            if self._state == "HALF_OPEN":
+                self._success_count += 1
+                if self._success_count >= self._success_threshold:
+                    log.info("Circuit breaker transitioning from HALF_OPEN to CLOSED")
+                    self._state = "CLOSED"
+                    self._success_count = 0
+    
+    async def _on_failure(self) -> None:
+        """Handle failed call."""
+        async with self._lock:
+            self._failure_count += 1
+            self._last_failure_time = time.time()
+            
+            if self._state == "HALF_OPEN":
+                log.error("Circuit breaker transitioning from HALF_OPEN to OPEN after failure")
+                self._state = "OPEN"
+                self._success_count = 0
+            elif self._failure_count >= self._failure_threshold:
+                log.error(
+                    "Circuit breaker transitioning from CLOSED to OPEN after %d failures",
+                    self._failure_count
+                )
+                self._state = "OPEN"
+
+
 class OIDCAuthorizer(AuthenticatorAndAuthorizer):
     """OIDC-based authenticator and authorizer.
     
@@ -343,17 +442,48 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
     Role mappings are loaded from the auth file.
     """
     
-    def __init__(self, config: Config, auth_file: str | None = None) -> None:
+    DEFAULT_JWKS_TTL = 3600  # Default TTL in seconds if not in Cache-Control header
+    
+    def __init__(
+        self,
+        config: Config,
+        auth_file: str | None = None,
+        *,
+        circuit_breaker_failure_threshold: int = 5,
+        circuit_breaker_recovery_timeout: float = 60.0,
+        circuit_breaker_success_threshold: int = 2,
+    ) -> None:
         """Initialize the OIDC authorizer.
         
         Args:
             config: Karapace configuration containing OIDC settings
             auth_file: Optional path to auth file containing OIDC role mappings
+            circuit_breaker_failure_threshold: Number of failures before opening circuit
+            circuit_breaker_recovery_timeout: Time in seconds before attempting recovery
+            circuit_breaker_success_threshold: Number of successes to close circuit
         """
         self.config = config
         self.auth_file = auth_file
         self._oidc_role_mappings: dict[str, list[str]] = {}
         self._http_authorizer: HTTPAuthorizer | None = None
+        
+        # Initialize HTTP client session (will be set in start())
+        self._session: ClientSession | None = None
+        
+        # Initialize circuit breaker
+        self._circuit_breaker = CircuitBreaker(
+            failure_threshold=circuit_breaker_failure_threshold,
+            recovery_timeout=circuit_breaker_recovery_timeout,
+            success_threshold=circuit_breaker_success_threshold,
+        )
+        
+        # Single-flight mechanism: track in-flight JWKS fetch tasks
+        self._inflight_jwks_task: asyncio.Task[dict[str, Any]] | None = None
+        self._inflight_lock = asyncio.Lock()
+        
+        # JWKS cache (will be populated after fetching)
+        self._jwks_cache: dict[str, Any] | None = None
+        self._jwks_cache_expiry: float | None = None
         
         # Load OIDC role mappings from auth file if provided
         if auth_file:
@@ -361,35 +491,267 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
     
     async def start(self, stats: StatsClient) -> None:
         """Start the authorizer and load role mappings."""
+        # Initialize aiohttp ClientSession
+        timeout = ClientTimeout(total=30)
+        self._session = ClientSession(timeout=timeout)
+        
+        # Start HTTP authorizer if present
         if self._http_authorizer:
             await self._http_authorizer.start(stats)
             self._oidc_role_mappings = self._http_authorizer.oidc_role_mappings
+        
+        # Pre-warm the cache by fetching JWKS
+        if self.config.sasl_oauthbearer_jwks_endpoint_url:
+            try:
+                await self._get_jwks_with_single_flight()
+                log.info("Successfully pre-warmed JWKS cache")
+            except Exception as e:
+                log.error("Failed to pre-warm JWKS cache: %s", e)
     
     async def close(self) -> None:
         """Close the authorizer and cleanup resources."""
+        # Close aiohttp session
+        if self._session:
+            await self._session.close()
+            self._session = None
+        
+        # Close HTTP authorizer
         if self._http_authorizer:
             await self._http_authorizer.close()
+    
+    def _parse_cache_control(self, cache_control: str | None) -> int:
+        """Parse Cache-Control header to extract max-age.
+        
+        Args:
+            cache_control: Cache-Control header value
+        
+        Returns:
+            TTL in seconds, or DEFAULT_JWKS_TTL if not found
+        """
+        if not cache_control:
+            return self.DEFAULT_JWKS_TTL
+        
+        # Parse max-age directive
+        for directive in cache_control.split(","):
+            directive = directive.strip()
+            if directive.startswith("max-age="):
+                try:
+                    return int(directive.split("=")[1])
+                except (ValueError, IndexError):
+                    pass
+        
+        return self.DEFAULT_JWKS_TTL
+    
+    async def _fetch_jwks(self) -> dict[str, Any]:
+        """Fetch JWKS from the OIDC provider.
+        
+        This method is wrapped by the circuit breaker and fetches the JWKS
+        from the configured endpoint. It handles network errors, timeouts,
+        and non-200 status codes.
+        
+        Returns:
+            The JWKS data as a dictionary
+        
+        Raises:
+            ValueError: If the response is not valid JSON or has invalid status
+            Exception: For network errors, timeouts, or other failures
+        """
+        if not self.config.sasl_oauthbearer_jwks_endpoint_url:
+            raise ValueError("JWKS endpoint URL is not configured")
+        
+        if self._session is None:
+            raise RuntimeError("HTTP session not initialized. Call start() first.")
+        
+        url = self.config.sasl_oauthbearer_jwks_endpoint_url
+        
+        try:
+            async with self._session.get(url) as response:
+                if response.status != 200:
+                    error_msg = f"Failed to fetch JWKS: HTTP {response.status}"
+                    log.error(error_msg)
+                    raise ValueError(error_msg)
+                
+                jwks_data = await response.json()
+                
+                # Extract TTL from Cache-Control header
+                cache_control = response.headers.get("Cache-Control")
+                ttl = self._parse_cache_control(cache_control)
+                
+                # Update cache
+                self._jwks_cache = jwks_data
+                self._jwks_cache_expiry = time.time() + ttl
+                
+                log.info("Successfully fetched JWKS, TTL: %d seconds", ttl)
+                return jwks_data
+        
+        except asyncio.TimeoutError:
+            log.error("Timeout while fetching JWKS from %s", url)
+            raise
+        except Exception as e:
+            log.error("Error fetching JWKS from %s: %s", url, e)
+            raise
+    
+    async def _get_jwks_with_single_flight(self) -> dict[str, Any]:
+        """Get JWKS with single-flight mechanism.
+        
+        This method ensures only one concurrent fetch operation happens at a time.
+        Multiple concurrent requests will await the same in-flight task.
+        
+        Returns:
+            The JWKS data as a dictionary
+        
+        Raises:
+            CircuitBreakerError: If the circuit breaker is open
+            Exception: For fetch failures
+        """
+        # Check if cache is still valid
+        if (
+            self._jwks_cache is not None
+            and self._jwks_cache_expiry is not None
+            and time.time() < self._jwks_cache_expiry
+        ):
+            return self._jwks_cache
+        
+        # Use lock to implement single-flight
+        async with self._inflight_lock:
+            # Double-check cache after acquiring lock
+            if (
+                self._jwks_cache is not None
+                and self._jwks_cache_expiry is not None
+                and time.time() < self._jwks_cache_expiry
+            ):
+                return self._jwks_cache
+            
+            # Check if there's already an in-flight request
+            if self._inflight_jwks_task is not None and not self._inflight_jwks_task.done():
+                # Wait for the in-flight request to complete
+                try:
+                    return await self._inflight_jwks_task
+                except Exception:
+                    # If the in-flight task failed, we'll create a new one
+                    pass
+            
+            # Create a new fetch task
+            async def fetch_with_circuit_breaker() -> dict[str, Any]:
+                return await self._circuit_breaker.call(self._fetch_jwks)
+            
+            self._inflight_jwks_task = asyncio.create_task(fetch_with_circuit_breaker())
+        
+        # Wait for the task to complete (outside the lock)
+        try:
+            result = await self._inflight_jwks_task
+            return result
+        except Exception:
+            # Clean up failed task
+            async with self._inflight_lock:
+                if self._inflight_jwks_task and self._inflight_jwks_task.done():
+                    self._inflight_jwks_task = None
+            raise
     
     def authenticate(self, *, username: str, password: str) -> User | None:
         """Authenticate a user using OIDC token.
         
-        This is a placeholder implementation. Actual token validation will be added later.
+        This method decodes and validates a JWT token using the cached JWKS.
+        It performs signature verification and validates all required claims
+        including issuer, audience, and expiration.
         
         Args:
-            username: The username (subject) from the OIDC token
-            password: The OIDC token (JWT)
+            username: Not used for OIDC authentication (kept for interface compatibility)
+            password: The OIDC token (JWT) to validate
         
         Returns:
-            A User object representing the authenticated user, or None if authentication fails
+            A User object representing the authenticated user with claims from the token
+        
+        Raises:
+            AuthenticationError: If token validation fails for any reason
         """
-        # Placeholder: return a temporary User object for type-correctness
-        # Actual implementation will validate the JWT token and extract user information
-        return User(
-            username=username,
-            algorithm=HashAlgorithm.SHA256,
-            salt="",
-            password_hash=""
-        )
+        token = password
+        
+        # Validate JWKS cache is available
+        if self._jwks_cache is None:
+            log.error("JWKS cache is not available for token validation")
+            raise AuthenticationError("JWKS cache is not available")
+        
+        try:
+            # Create PyJWKSet from cached JWKS
+            jwks = PyJWKSet.from_dict(self._jwks_cache)
+            
+            # Get the JWT header to extract the key ID (kid)
+            header = get_unverified_header(token)
+            
+            # Get the kid from the header
+            kid = header.get("kid")
+            if not kid:
+                log.error("Token missing 'kid' (key ID) in header")
+                raise AuthenticationError("Token missing key ID")
+            
+            # Get the signing key from JWKS
+            try:
+                signing_key = jwks[kid]
+            except KeyError:
+                log.error("Token signed with unknown key ID: %s", kid)
+                raise AuthenticationError("Unknown signing key")
+            
+            # Decode and validate the token with all verifications
+            # This performs:
+            # - Signature verification using the signing key
+            # - Issuer validation
+            # - Audience validation  
+            # - Expiration validation
+            decoded_token = jwt_decode(
+                token,
+                key=signing_key.key,
+                algorithms=["RS256"],
+                issuer=self.config.sasl_oauthbearer_expected_issuer,
+                audience=self.config.sasl_oauthbearer_expected_audience,
+                options={
+                    "verify_signature": True,
+                    "verify_exp": True,
+                    "verify_iss": True,
+                    "verify_aud": True,
+                    "require": ["exp", "iss", "aud", "sub"],
+                }
+            )
+            
+            # Extract username from the 'sub' (subject) claim
+            subject = decoded_token.get("sub")
+            if not subject:
+                log.error("Token missing 'sub' (subject) claim")
+                raise AuthenticationError("Token missing subject claim")
+            
+            # Create and return User object with token claims
+            log.info("Successfully authenticated user: %s", subject)
+            return User(
+                username=subject,
+                algorithm=HashAlgorithm.SHA256,
+                salt="",
+                password_hash=""
+            )
+        
+        except AuthenticationError:
+            # Re-raise AuthenticationError as-is (these are already logged and formatted)
+            raise
+        except InvalidSignatureError:
+            log.error("Token has invalid signature")
+            raise AuthenticationError("Invalid token signature")
+        except ExpiredSignatureError:
+            log.error("Token has expired")
+            raise AuthenticationError("Token has expired")
+        except InvalidIssuerError:
+            log.error("Token has invalid issuer")
+            raise AuthenticationError("Invalid token issuer")
+        except InvalidAudienceError:
+            log.error("Token has invalid audience")
+            raise AuthenticationError("Invalid token audience")
+        except MissingRequiredClaimError as e:
+            log.error("Token missing required claim: %s", e)
+            raise AuthenticationError(f"Token missing required claim: {e}")
+        except (DecodeError, InvalidTokenError) as e:
+            log.error("Token decode error: %s", e)
+            raise AuthenticationError("Invalid token format")
+        except Exception as e:
+            log.error("Unexpected error during token validation: %s", e)
+            raise AuthenticationError("Token validation failed")
     
     def get_user(self, username: str) -> User | None:
         """Get a user by username.
