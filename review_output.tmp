@@ -1,0 +1,22 @@
+[REVIEW_SUMMARY]
+- Implemented plan items are present and functional:
+  - Roles are extracted in `OIDCAuthorizer.authenticate` via configurable JMESPath and stored on `User.roles`.
+  - `OIDCAuthorizer.check_authorization` translates roles to permissions using auth file `oidc_role_mappings`, supports wildcards, and logs outcomes.
+  - `HTTPAuthorizer` loads and validates `oidc_role_mappings`, exposing them for `OIDCAuthorizer` consumption; backward compatibility without the section is handled.
+  - Unit tests cover role extraction formats, authorization success/failure, unmapped roles, missing mappings, resource pattern matching, and multiple roles.
+- Code quality is generally good: clear types, defensive checks, sensible logging, and safe pattern handling.
+- Notable issues and suggestions:
+  - Duplicate tests in `tests/unit/test_auth.py` (e.g., `test_authenticate_extracts_roles_from_list`, `test_check_authorization_with_sufficient_permissions`, and others appear twice). Remove duplicates to reduce noise and accidental redefinition/override.
+  - Consider using the canonical PyJWT API to fetch keys from `PyJWKSet` (e.g., `get_key(kid)`) for clarity and forward-compatibility, instead of assuming subscriptability.
+  - Logging level: repeated authorization denials (no role mappings / no roles) use `error`; consider `warning` to avoid log noise under expected misconfig/user states while still surfacing metrics.
+  - `OIDCAuthorizer.get_user` returns a placeholder `User`; ensure it is not used in non-OIDC paths, or return `None`/raise to prevent accidental reliance.
+- Changes are within the scope of the issue; dependency addition (`jmespath < 2`) is appropriate.
+
+[ASSESSMENT]
+Code quality and readability: 2
+Potential bugs or issues: 2
+Security considerations: 1
+Best practices compliance: 2
+Task completeness: 1
+File scope: 1
+Conciseness: 3

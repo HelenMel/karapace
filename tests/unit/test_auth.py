@@ -447,26 +447,6 @@ def test_oidc_authorizer_with_auth_file() -> None:
         os.unlink(auth_file)
 
 
-def test_oidc_authorizer_placeholder_methods() -> None:
-    """Test OIDCAuthorizer placeholder method implementations."""
-    config = Config()
-    authorizer = OIDCAuthorizer(config=config)
-    
-    # Test get_user returns a User object (still a placeholder)
-    user = authorizer.get_user("testuser")
-    assert user is not None
-    assert isinstance(user, User)
-    assert user.username == "testuser"
-    
-    # Test check_authorization returns False (placeholder)
-    result = authorizer.check_authorization(user, Operation.Read, "Subject:test")
-    assert result is False
-    
-    # Test check_authorization_any returns False (placeholder)
-    result = authorizer.check_authorization_any(user, Operation.Read, ["Subject:test"])
-    assert result is False
-
-
 def test_http_authorizer_backward_compatibility_without_oidc_role_mappings() -> None:
     """Test that auth files without oidc_role_mappings still work (backward compatibility)."""
     auth_data = {
@@ -1358,3 +1338,1081 @@ def test_authenticate_with_missing_subject_claim(
     # Authenticate should fail
     with pytest.raises(AuthenticationError, match="Token missing required claim"):
         authorizer.authenticate(username="", password=token)
+
+
+# Role extraction tests
+
+
+def test_authenticate_extracts_roles_from_list(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate extracts roles from token when they are in a list."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with roles as a list
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={"roles": ["admin", "user", "viewer"]}
+    )
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has roles
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == ["admin", "user", "viewer"]
+
+
+def test_authenticate_extracts_roles_from_nested_path(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate extracts roles from nested token claims using JMESPath."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "resource_access.karapace.roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with nested roles (Keycloak-style)
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={
+            "resource_access": {
+                "karapace": {
+                    "roles": ["karapace-admin", "karapace-writer"]
+                }
+            }
+        }
+    )
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has roles
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == ["karapace-admin", "karapace-writer"]
+
+
+def test_authenticate_extracts_single_role_as_string(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate handles a single role as a string."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "role"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with a single role as string
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={"role": "admin"}
+    )
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has role
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == ["admin"]
+
+
+def test_authenticate_handles_missing_roles_claim(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate handles missing roles claim gracefully."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token without roles claim
+    token = create_valid_token(rsa_keys)
+    
+    # Authenticate should succeed but with empty roles
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has no roles
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == []
+
+
+def test_authenticate_handles_invalid_roles_format(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate handles invalid roles format (not list or string)."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with roles as a number (invalid)
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={"roles": 123}
+    )
+    
+    # Authenticate should succeed but with empty roles
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has no roles
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == []
+
+
+def test_authenticate_filters_non_string_roles(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate filters out non-string values from roles list."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with mixed types in roles list
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={"roles": ["admin", 123, "user", None, "viewer"]}
+    )
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify only string roles are kept
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == ["admin", "user", "viewer"]
+
+
+def test_authenticate_without_roles_claim_path_configured(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate works when roles claim path is not configured."""
+    import time
+    
+    # Don't configure roles claim path
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = None
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with roles
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={"roles": ["admin", "user"]}
+    )
+    
+    # Authenticate should succeed but without extracting roles
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has no roles
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == []
+
+
+def test_authenticate_handles_invalid_jmespath_expression(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate handles invalid JMESPath expression gracefully."""
+    import time
+    
+    # Use an invalid JMESPath expression
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles[invalid"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with roles
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={"roles": ["admin"]}
+    )
+    
+    # Authenticate should succeed but with empty roles
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has no roles
+    assert user is not None
+    assert user.username == "test-user"
+    assert user.roles == []
+
+
+# Authorization tests with roles
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_sufficient_permissions() -> None:
+    """Test authorization succeeds when user has sufficient permissions."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:*", "write:*"]},
+            {"role": "viewer", "permissions": ["read:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with admin role
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Check authorization for read operation
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test-subject") is True
+        
+        # Check authorization for write operation
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-subject") is True
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_insufficient_permissions() -> None:
+    """Test authorization fails when user has insufficient permissions."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "viewer", "permissions": ["read:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with viewer role
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["viewer"]
+        )
+        
+        # Check authorization for read operation (should succeed)
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test-subject") is True
+        
+        # Check authorization for write operation (should fail)
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-subject") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_no_permissions() -> None:
+    """Test authorization fails when user has no permissions."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:*", "write:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with no roles
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=[]
+        )
+        
+        # Check authorization should fail
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test-subject") is False
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-subject") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_unmapped_role() -> None:
+    """Test authorization when user has a role not in the auth file mappings."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:*", "write:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with an unmapped role
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["unknown-role"]
+        )
+        
+        # Check authorization should fail
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test-subject") is False
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-subject") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_without_role_mappings() -> None:
+    """Test authorization when auth file doesn't contain OIDC role mappings."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with roles
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Check authorization should fail (no role mappings configured)
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test-subject") is False
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-subject") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_resource_patterns() -> None:
+    """Test authorization with different resource patterns."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "subject-admin", "permissions": ["write:Subject:*"]},
+            {"role": "config-reader", "permissions": ["read:Config:*"]},
+            {"role": "specific-writer", "permissions": ["write:Subject:my-subject"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Test subject-admin role
+        user1 = User(
+            username="user1",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["subject-admin"]
+        )
+        assert authorizer.check_authorization(user1, Operation.Write, "Subject:any-subject") is True
+        assert authorizer.check_authorization(user1, Operation.Read, "Subject:any-subject") is True
+        assert authorizer.check_authorization(user1, Operation.Read, "Config:any-config") is False
+        
+        # Test config-reader role
+        user2 = User(
+            username="user2",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["config-reader"]
+        )
+        assert authorizer.check_authorization(user2, Operation.Read, "Config:any-config") is True
+        assert authorizer.check_authorization(user2, Operation.Write, "Config:any-config") is False
+        assert authorizer.check_authorization(user2, Operation.Read, "Subject:any-subject") is False
+        
+        # Test specific-writer role
+        user3 = User(
+            username="user3",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["specific-writer"]
+        )
+        assert authorizer.check_authorization(user3, Operation.Write, "Subject:my-subject") is True
+        assert authorizer.check_authorization(user3, Operation.Read, "Subject:my-subject") is True
+        assert authorizer.check_authorization(user3, Operation.Write, "Subject:other-subject") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_any_with_roles() -> None:
+    """Test check_authorization_any with roles."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["write:Subject:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with admin role
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Check authorization for any resource in the list
+        assert authorizer.check_authorization_any(
+            user,
+            Operation.Write,
+            ["Config:test", "Subject:test", "Unknown:test"]
+        ) is True
+        
+        # Check authorization when no resource matches
+        assert authorizer.check_authorization_any(
+            user,
+            Operation.Write,
+            ["Config:test", "Unknown:test"]
+        ) is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_multiple_roles() -> None:
+    """Test authorization when user has multiple roles."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "reader", "permissions": ["read:Subject:*"]},
+            {"role": "writer", "permissions": ["write:Config:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with multiple roles
+        user = User(
+            username="test-user",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["reader", "writer"]
+        )
+        
+        # User should have permissions from both roles
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is True
+        assert authorizer.check_authorization(user, Operation.Write, "Config:test") is True
+        assert authorizer.check_authorization(user, Operation.Read, "Config:test") is True  # Write implies Read
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+def test_authenticate_extracts_roles_from_list(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate extracts roles from token when they are in a list."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with roles claim
+    token = create_valid_token(rsa_keys, extra_claims={"roles": ["admin", "user"]})
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify roles were extracted
+    assert user is not None
+    assert user.roles == ["admin", "user"]
+
+
+def test_authenticate_extracts_roles_from_string(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate extracts roles from token when they are a single string."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "role"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with a single role as string
+    token = create_valid_token(rsa_keys, extra_claims={"role": "admin"})
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify role was extracted
+    assert user is not None
+    assert user.roles == ["admin"]
+
+
+def test_authenticate_extracts_nested_roles(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate extracts roles from nested token claims using JMESPath."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "resource_access.karapace.roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with nested roles claim (Keycloak-style)
+    token = create_valid_token(
+        rsa_keys,
+        extra_claims={
+            "resource_access": {
+                "karapace": {
+                    "roles": ["admin", "writer"]
+                }
+            }
+        }
+    )
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify roles were extracted
+    assert user is not None
+    assert user.roles == ["admin", "writer"]
+
+
+def test_authenticate_handles_missing_roles_claim(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate handles missing roles claim gracefully."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token without roles claim
+    token = create_valid_token(rsa_keys)
+    
+    # Authenticate should still succeed
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has no roles
+    assert user is not None
+    assert user.roles == []
+
+
+def test_authenticate_handles_invalid_roles_format(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate handles invalid roles format gracefully."""
+    import time
+    
+    config_for_jwt_auth.sasl_oauthbearer_roles_claim_path = "roles"
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with invalid roles format (number)
+    token = create_valid_token(rsa_keys, extra_claims={"roles": 123})
+    
+    # Authenticate should still succeed
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify user has no roles
+    assert user is not None
+    assert user.roles == []
+
+
+def test_authenticate_without_roles_claim_path(
+    config_for_jwt_auth: Config,
+    rsa_keys: tuple[Any, Any],
+    jwks_with_real_key: dict[str, Any],
+) -> None:
+    """Test that authenticate works when roles_claim_path is not configured."""
+    import time
+    
+    # Don't set roles_claim_path
+    authorizer = OIDCAuthorizer(config=config_for_jwt_auth)
+    authorizer._jwks_cache = jwks_with_real_key
+    authorizer._jwks_cache_expiry = time.time() + 3600
+    
+    # Create a token with roles claim
+    token = create_valid_token(rsa_keys, extra_claims={"roles": ["admin"]})
+    
+    # Authenticate
+    user = authorizer.authenticate(username="", password=token)
+    
+    # Verify no roles were extracted
+    assert user is not None
+    assert user.roles == []
+
+
+# Authorization tests
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_sufficient_permissions() -> None:
+    """Test authorization succeeds when user has sufficient permissions."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:*", "write:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with admin role
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Check authorization for read
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is True
+        
+        # Check authorization for write
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test") is True
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_insufficient_permissions() -> None:
+    """Test authorization fails when user has insufficient permissions."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "reader", "permissions": ["read:Subject:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with reader role
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["reader"]
+        )
+        
+        # Check authorization for read (should succeed)
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is True
+        
+        # Check authorization for write (should fail)
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_no_permissions() -> None:
+    """Test authorization fails when user has no permissions."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with no roles
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=[]
+        )
+        
+        # Check authorization (should fail)
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_unmapped_role() -> None:
+    """Test authorization when user has a role not in the auth file."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with unmapped role
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["unknown-role"]
+        )
+        
+        # Check authorization (should fail)
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_without_role_mappings() -> None:
+    """Test authorization when auth file doesn't contain OIDC role mappings."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with roles
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Check authorization (should fail due to no role mappings)
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_pattern_matching() -> None:
+    """Test authorization with various resource patterns."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["read:Subject:*", "write:Subject:test-*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with admin role
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Test wildcard matching for read
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:anything") is True
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is True
+        
+        # Test prefix matching for write
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-1") is True
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test-abc") is True
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:other") is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_any_with_multiple_resources() -> None:
+    """Test check_authorization_any with multiple resources."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "reader", "permissions": ["read:Subject:allowed"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with reader role
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["reader"]
+        )
+        
+        # Test with one allowed resource
+        assert authorizer.check_authorization_any(
+            user,
+            Operation.Read,
+            ["Subject:denied", "Subject:allowed", "Subject:other"]
+        ) is True
+        
+        # Test with no allowed resources
+        assert authorizer.check_authorization_any(
+            user,
+            Operation.Read,
+            ["Subject:denied", "Subject:other"]
+        ) is False
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_admin_permission() -> None:
+    """Test that admin permission grants all operations."""
+    auth_data = {
+        "users": [],
+        "permissions": [],
+        "oidc_role_mappings": [
+            {"role": "admin", "permissions": ["admin:*"]},
+        ],
+    }
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(auth_data, f)
+        auth_file = f.name
+    
+    try:
+        config = Config()
+        authorizer = OIDCAuthorizer(config=config, auth_file=auth_file)
+        await authorizer.start(MagicMock())
+        
+        # Create a user with admin role
+        user = User(
+            username="testuser",
+            algorithm=HashAlgorithm.SHA256,
+            salt="",
+            password_hash="",
+            roles=["admin"]
+        )
+        
+        # Admin should be able to read
+        assert authorizer.check_authorization(user, Operation.Read, "Subject:test") is True
+        
+        # Admin should be able to write
+        assert authorizer.check_authorization(user, Operation.Write, "Subject:test") is True
+        
+        await authorizer.close()
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+@pytest.mark.asyncio
+async def test_check_authorization_with_null_user() -> None:
+    """Test that authorization fails with null user."""
+    config = Config()
+    authorizer = OIDCAuthorizer(config=config)
+    
+    # Check authorization with None user (should fail)
+    assert authorizer.check_authorization(None, Operation.Read, "Subject:test") is False

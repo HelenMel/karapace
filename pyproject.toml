@@ -17,6 +17,7 @@ dependencies = [
   "confluent-kafka == 2.4.0",
   "fastapi[standard] == 0.115.5",
   "isodate < 1",
+  "jmespath < 2",
   "jsonschema < 5",
   "lz4",
   "networkx < 4",

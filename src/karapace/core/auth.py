@@ -31,6 +31,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import jmespath
 import logging
 import os
 import re
@@ -80,6 +81,7 @@ class User:
     algorithm: HashAlgorithm
     salt: str
     password_hash: str = field(repr=False)
+    roles: list[str] = field(default_factory=list)
 
     def compare_password(self, plaintext_password: str) -> bool:
         return compare_digest(self.password_hash, hash_password(self.algorithm, self.salt, plaintext_password))
@@ -719,13 +721,42 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
                 log.error("Token missing 'sub' (subject) claim")
                 raise AuthenticationError("Token missing subject claim")
             
-            # Create and return User object with token claims
-            log.info("Successfully authenticated user: %s", subject)
+            # Extract roles from token using configured path
+            roles: list[str] = []
+            if self.config.sasl_oauthbearer_roles_claim_path:
+                try:
+                    # Use jmespath to extract roles from token claims
+                    roles_data = jmespath.search(self.config.sasl_oauthbearer_roles_claim_path, decoded_token)
+                    
+                    # Validate and normalize roles data
+                    if roles_data is not None:
+                        if isinstance(roles_data, list):
+                            # Filter to only string values
+                            roles = [str(role) for role in roles_data if isinstance(role, str)]
+                            if len(roles) != len(roles_data):
+                                log.warning("Some roles in token are not strings and were ignored for user '%s'", subject)
+                        elif isinstance(roles_data, str):
+                            # Single role as string
+                            roles = [roles_data]
+                        else:
+                            log.warning("Roles claim has unexpected format (not list or string) for user '%s'", subject)
+                    else:
+                        log.warning("Roles claim path '%s' did not match any data in token for user '%s'",
+                                  self.config.sasl_oauthbearer_roles_claim_path, subject)
+                except jmespath.exceptions.JMESPathError as e:
+                    log.error("Invalid JMESPath expression '%s': %s", 
+                             self.config.sasl_oauthbearer_roles_claim_path, e)
+                except Exception as e:
+                    log.error("Error extracting roles from token for user '%s': %s", subject, e)
+            
+            # Create and return User object with token claims and roles
+            log.info("Successfully authenticated user: %s with %d roles", subject, len(roles))
             return User(
                 username=subject,
                 algorithm=HashAlgorithm.SHA256,
                 salt="",
-                password_hash=""
+                password_hash="",
+                roles=roles
             )
         
         except AuthenticationError:
@@ -775,7 +806,9 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
     def check_authorization(self, user: User | None, operation: Operation, resource: str) -> bool:
         """Check if a user is authorized to perform an operation on a resource.
         
-        This is a placeholder implementation. Actual authorization logic will be added later.
+        This method uses OIDC role mappings to determine if the user has the required
+        permissions. The user's roles (extracted from the token) are translated into
+        permissions using the role mappings from the auth file.
         
         Args:
             user: The user to check authorization for
@@ -785,13 +818,91 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         Returns:
             True if authorized, False otherwise
         """
-        # Placeholder: always return False until actual implementation
+        if user is None:
+            log.error("Authorization check failed: user is None")
+            return False
+        
+        # Refresh role mappings from HTTPAuthorizer if available
+        if self._http_authorizer:
+            self._oidc_role_mappings = self._http_authorizer.oidc_role_mappings
+        
+        # If no role mappings are configured, deny access
+        if not self._oidc_role_mappings:
+            log.error("Authorization check failed for user '%s': no OIDC role mappings configured", user.username)
+            return False
+        
+        # If user has no roles, deny access
+        if not user.roles:
+            log.error("Authorization check failed for user '%s': user has no roles", user.username)
+            return False
+        
+        # Collect all permissions from user's roles
+        user_permissions: set[str] = set()
+        for role in user.roles:
+            if role in self._oidc_role_mappings:
+                user_permissions.update(self._oidc_role_mappings[role])
+            else:
+                log.warning("User '%s' has role '%s' which is not in OIDC role mappings", user.username, role)
+        
+        # If user has no permissions after mapping, deny access
+        if not user_permissions:
+            log.error("Authorization check failed for user '%s': no permissions after role mapping", user.username)
+            return False
+        
+        # Check if any permission matches the requested operation and resource
+        # Permission format: "operation:resource_pattern"
+        # Examples: "read:*", "write:Subject:*", "read:Subject:my-subject"
+        for permission in user_permissions:
+            parts = permission.split(":", 1)
+            if len(parts) != 2:
+                log.warning("Invalid permission format '%s' for user '%s'", permission, user.username)
+                continue
+            
+            perm_operation, perm_resource_pattern = parts
+            
+            # Check operation match
+            # "read" permission allows Read operations
+            # "write" permission allows both Read and Write operations
+            operation_match = False
+            if perm_operation.lower() == "read" and operation == Operation.Read:
+                operation_match = True
+            elif perm_operation.lower() == "write":
+                operation_match = True  # Write implies Read
+            elif perm_operation.lower() == "admin":
+                operation_match = True  # Admin implies all operations
+            
+            if not operation_match:
+                continue
+            
+            # Check resource match using pattern matching
+            # Convert glob-style pattern to regex
+            try:
+                # Escape special regex characters except * and ?
+                pattern = re.escape(perm_resource_pattern)
+                # Replace escaped wildcards with regex equivalents
+                pattern = pattern.replace(r"\*", ".*").replace(r"\?", ".")
+                # Anchor the pattern
+                pattern = f"^{pattern}$"
+                
+                if re.match(pattern, resource):
+                    log.info("Authorization granted for user '%s': operation=%s, resource='%s', matched_permission='%s'",
+                            user.username, operation.value, resource, permission)
+                    return True
+            except re.error as e:
+                log.error("Invalid resource pattern '%s' in permission '%s': %s", 
+                         perm_resource_pattern, permission, e)
+                continue
+        
+        log.error("Authorization denied for user '%s': operation=%s, resource='%s'", 
+                 user.username, operation.value, resource)
         return False
     
     def check_authorization_any(self, user: User | None, operation: Operation, resources: list[str]) -> bool:
         """Check if a user is authorized to perform an operation on any of the given resources.
         
-        This is a placeholder implementation. Actual authorization logic will be added later.
+        This method checks if the user is authorized for at least one of the provided resources.
+        It uses the same authorization logic as check_authorization but returns True as soon
+        as any resource matches.
         
         Args:
             user: The user to check authorization for
@@ -801,15 +912,29 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         Returns:
             True if authorized for at least one resource, False otherwise
         """
-        # Placeholder: always return False until actual implementation
+        if user is None:
+            log.error("Authorization check failed: user is None")
+            return False
+        
+        # Check each resource
+        for resource in resources:
+            if self.check_authorization(user, operation, resource):
+                return True
+        
         return False
     
     def get_oidc_role_mappings(self) -> dict[str, list[str]]:
         """Get the OIDC role mappings loaded from the auth file.
         
+        This method also refreshes the role mappings from HTTPAuthorizer if available.
+        
         Returns:
             A dictionary mapping role names to lists of permissions
         """
+        # Refresh role mappings from HTTPAuthorizer if available
+        if self._http_authorizer:
+            self._oidc_role_mappings = self._http_authorizer.oidc_role_mappings
+        
         return self._oidc_role_mappings
 
 
