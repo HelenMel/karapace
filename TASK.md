@@ -154,16 +154,16 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Ensure proper error handling when auth file doesn't contain OIDC role mappings section.
 
 **Quality Gates:**
--   [ ] **Unit Tests:**
+-   [x] **Unit Tests:**
     -   Test role extraction from various example token payloads.
     -   Test `check_authorization` for users with sufficient, insufficient, and no permissions.
     -   Test the case where a user has a role that is not in the auth file's `oidc_role_mappings`.
     -   Test proper handling when auth file doesn't contain OIDC role mappings section.
     -   Add tests for logic only, without testing logging.
--   [ ] **Type Checking:** Passes type checking.
--   [ ] **Linting:** Passes linting.
--   [ ] **Error Handling:** Handle cases where the roles claim is missing or has an unexpected format, and when role mappings are not available in auth file.
--   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
+-   [x] **Type Checking:** Passes type checking.
+-   [x] **Linting:** Passes linting.
+-   [x] **Error Handling:** Handle cases where the roles claim is missing or has an unexpected format, and when role mappings are not available in auth file.
+-   [x] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
 
 ---
 

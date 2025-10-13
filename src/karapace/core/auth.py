@@ -942,7 +942,12 @@ def get_authorizer(
     config: Config,
     http_authorizer: HTTPAuthorizer,
     no_auth_authorizer: NoAuthAndAuthz,
+    oidc_authorizer: OIDCAuthorizer,
 ) -> AuthenticatorAndAuthorizer:
+    # If OIDC is configured, use OIDCAuthorizer
+    if config.sasl_oauthbearer_jwks_endpoint_url:
+        return oidc_authorizer
+    # Otherwise, fall back to HTTP authorizer or no auth
     return http_authorizer if config.registry_authfile else no_auth_authorizer
 
 
