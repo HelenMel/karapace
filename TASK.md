@@ -180,11 +180,11 @@ This document breaks down the implementation of OIDC authentication, as designed
     -   Modify it to extract the `Authorization: Bearer <token>` and call the authorizer's `authenticate` method.
 
 **Quality Gates:**
--   [ ] **Integration Tests:** Add integration tests that send requests with valid and invalid mock OIDC tokens to a running Karapace instance and assert the correct HTTP response codes (200, 401, 403).
--   [ ] **Type Checking:** Passes type checking.
--   [ ] **Linting:** Passes linting.
--   [ ] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
--   [ ] **Scope:** `src/karapace/core/auth_container.py`, `tests/integration/`, and the relevant API/middleware files are modified.
+-   [x] **Integration Tests:** Add integration tests that send requests with valid and invalid mock OIDC tokens to a running Karapace instance and assert the correct HTTP response codes (200, 401, 403).
+-   [x] **Type Checking:** Passes type checking.
+-   [x] **Linting:** Passes linting.
+-   [x] **Logging:** There are at least one error log for each unhappy case and at most one log for successful completion.
+-   [x] **Scope:** `src/karapace/core/auth_container.py`, `tests/integration/`, and the relevant API/middleware files are modified.
 
 ---
 
