@@ -16,6 +16,7 @@ from karapace.core.auth import (
     HashAlgorithm,
     HTTPAuthorizer,
     NoAuthAndAuthz,
+    OIDCAuthMetrics,
     OIDCAuthorizer,
     Operation,
     User,
@@ -2510,3 +2511,392 @@ def test_get_authorizer_oidc_takes_precedence_over_http() -> None:
     )
     
     assert result is oidc_authorizer
+
+
+def test_oidc_auth_metrics_initialization() -> None:
+    """Test OIDCAuthMetrics initialization."""
+    mock_meter = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=MagicMock())
+    mock_meter.create_histogram = MagicMock(return_value=MagicMock())
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    
+    # Verify all metrics are created
+    assert metrics.token_validation_total is not None
+    assert metrics.token_validation_duration_seconds is not None
+    assert metrics.jwks_fetch_total is not None
+    assert metrics.jwks_cache_total is not None
+    assert metrics.authorization_total is not None
+    
+    # Verify meter methods were called correctly
+    assert mock_meter.create_counter.call_count == 4  # 4 counters
+    assert mock_meter.create_histogram.call_count == 1  # 1 histogram
+
+
+@pytest.mark.asyncio
+async def test_oidc_authorizer_metrics_jwks_cache_hit() -> None:
+    """Test that JWKS cache hit is recorded in metrics."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Pre-populate cache
+    authorizer._jwks_cache = {"keys": []}
+    authorizer._jwks_cache_expiry = 9999999999.0  # Far future
+    
+    # Call method that checks cache
+    result = await authorizer._get_jwks_with_single_flight()
+    
+    # Verify cache hit was recorded
+    assert result == {"keys": []}
+    mock_counter.add.assert_called_with(1, {"result": "hit"})
+
+
+@pytest.mark.asyncio
+async def test_oidc_authorizer_metrics_jwks_cache_miss() -> None:
+    """Test that JWKS cache miss is recorded in metrics."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Mock session and response
+    mock_response = AsyncMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value={"keys": []})
+    mock_response.headers = {"Cache-Control": "max-age=3600"}
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    authorizer._session = mock_session
+    
+    # Call method with empty cache
+    await authorizer._get_jwks_with_single_flight()
+    
+    # Verify cache miss and fetch success were recorded
+    calls = [call[0] for call in mock_counter.add.call_args_list]
+    assert (1, {"result": "miss"}) in calls
+    assert (1, {"result": "success"}) in calls
+
+
+@pytest.mark.asyncio
+async def test_oidc_authorizer_metrics_jwks_fetch_failure() -> None:
+    """Test that JWKS fetch failure is recorded in metrics."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://example.com/jwks"
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Mock session with failed response
+    mock_response = AsyncMock()
+    mock_response.status = 500
+    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_response.__aexit__ = AsyncMock(return_value=None)
+    
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_response)
+    authorizer._session = mock_session
+    
+    # Call method and expect failure
+    with pytest.raises(ValueError):
+        await authorizer._fetch_jwks()
+    
+    # Verify fetch failure was recorded
+    mock_counter.add.assert_called_with(1, {"result": "failure"})
+
+
+def test_oidc_authorizer_metrics_token_validation_success() -> None:
+    """Test that successful token validation is recorded in metrics."""
+    config = Config()
+    config.sasl_oauthbearer_expected_issuer = "https://issuer.example.com"
+    config.sasl_oauthbearer_expected_audience = "my-audience"
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Mock JWKS cache
+    authorizer._jwks_cache = {
+        "keys": [
+            {
+                "kty": "RSA",
+                "kid": "test-key-id",
+                "use": "sig",
+                "n": "test-n",
+                "e": "AQAB"
+            }
+        ]
+    }
+    
+    # Mock JWT decoding
+    with patch("karapace.core.auth.PyJWKSet") as mock_jwks_class, \
+         patch("karapace.core.auth.get_unverified_header") as mock_get_header, \
+         patch("karapace.core.auth.jwt_decode") as mock_jwt_decode:
+        
+        mock_jwks = MagicMock()
+        mock_signing_key = MagicMock()
+        mock_signing_key.key = "test-key"
+        mock_jwks.__getitem__ = MagicMock(return_value=mock_signing_key)
+        mock_jwks_class.from_dict = MagicMock(return_value=mock_jwks)
+        
+        mock_get_header.return_value = {"kid": "test-key-id"}
+        mock_jwt_decode.return_value = {
+            "sub": "test-user",
+            "iss": "https://issuer.example.com",
+            "aud": "my-audience",
+        }
+        
+        # Call authenticate
+        user = authorizer.authenticate(username="", password="test-token")
+        
+        # Verify user was returned
+        assert user is not None
+        assert user.username == "test-user"
+        
+        # Verify metrics were recorded
+        calls = [call[0] for call in mock_counter.add.call_args_list]
+        assert (1, {"result": "success"}) in calls
+        
+        # Verify duration was recorded
+        assert mock_histogram.record.called
+        duration_call = mock_histogram.record.call_args
+        assert duration_call[0][1] == {"result": "success"}
+
+
+def test_oidc_authorizer_metrics_token_validation_failure_missing_kid() -> None:
+    """Test that token validation failure (missing kid) is recorded in metrics."""
+    config = Config()
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Mock JWKS cache
+    authorizer._jwks_cache = {"keys": []}
+    
+    # Mock JWT header without kid
+    with patch("karapace.core.auth.PyJWKSet"), \
+         patch("karapace.core.auth.get_unverified_header") as mock_get_header:
+        
+        mock_get_header.return_value = {}  # No kid
+        
+        # Call authenticate and expect failure
+        from karapace.core.auth import AuthenticationError
+        with pytest.raises(AuthenticationError):
+            authorizer.authenticate(username="", password="test-token")
+        
+        # Verify metrics were recorded
+        calls = [call[0] for call in mock_counter.add.call_args_list]
+        assert (1, {"result": "failure", "failure_reason": "missing_kid"}) in calls
+        
+        # Verify duration was recorded
+        assert mock_histogram.record.called
+
+
+def test_oidc_authorizer_metrics_token_validation_failure_expired() -> None:
+    """Test that token validation failure (expired) is recorded in metrics."""
+    config = Config()
+    config.sasl_oauthbearer_expected_issuer = "https://issuer.example.com"
+    config.sasl_oauthbearer_expected_audience = "my-audience"
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Mock JWKS cache
+    authorizer._jwks_cache = {"keys": [{"kid": "test-key-id"}]}
+    
+    # Mock JWT decoding to raise ExpiredSignatureError
+    from jwt.exceptions import ExpiredSignatureError
+    with patch("karapace.core.auth.PyJWKSet") as mock_jwks_class, \
+         patch("karapace.core.auth.get_unverified_header") as mock_get_header, \
+         patch("karapace.core.auth.jwt_decode") as mock_jwt_decode:
+        
+        mock_jwks = MagicMock()
+        mock_signing_key = MagicMock()
+        mock_signing_key.key = "test-key"
+        mock_jwks.__getitem__ = MagicMock(return_value=mock_signing_key)
+        mock_jwks_class.from_dict = MagicMock(return_value=mock_jwks)
+        
+        mock_get_header.return_value = {"kid": "test-key-id"}
+        mock_jwt_decode.side_effect = ExpiredSignatureError("Token expired")
+        
+        # Call authenticate and expect failure
+        from karapace.core.auth import AuthenticationError
+        with pytest.raises(AuthenticationError):
+            authorizer.authenticate(username="", password="test-token")
+        
+        # Verify metrics were recorded
+        calls = [call[0] for call in mock_counter.add.call_args_list]
+        assert (1, {"result": "failure", "failure_reason": "expired"}) in calls
+
+
+def test_oidc_authorizer_metrics_authorization_granted() -> None:
+    """Test that authorization granted is recorded in metrics."""
+    config = Config()
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Set up role mappings
+    authorizer._oidc_role_mappings = {
+        "admin": ["read:*", "write:*"]
+    }
+    
+    # Create user with admin role
+    user = User(
+        username="test-user",
+        algorithm=HashAlgorithm.SHA256,
+        salt="",
+        password_hash="",
+        roles=["admin"]
+    )
+    
+    # Check authorization
+    result = authorizer.check_authorization(user, Operation.Read, "Subject:test")
+    
+    # Verify authorization was granted
+    assert result is True
+    
+    # Verify metrics were recorded
+    mock_counter.add.assert_called_with(1, {"result": "granted"})
+
+
+def test_oidc_authorizer_metrics_authorization_denied_no_user() -> None:
+    """Test that authorization denied (no user) is recorded in metrics."""
+    config = Config()
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Check authorization with no user
+    result = authorizer.check_authorization(None, Operation.Read, "Subject:test")
+    
+    # Verify authorization was denied
+    assert result is False
+    
+    # Verify metrics were recorded
+    mock_counter.add.assert_called_with(1, {"result": "denied", "reason": "no_user"})
+
+
+def test_oidc_authorizer_metrics_authorization_denied_no_roles() -> None:
+    """Test that authorization denied (no roles) is recorded in metrics."""
+    config = Config()
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Set up role mappings
+    authorizer._oidc_role_mappings = {"admin": ["read:*"]}
+    
+    # Create user with no roles
+    user = User(
+        username="test-user",
+        algorithm=HashAlgorithm.SHA256,
+        salt="",
+        password_hash="",
+        roles=[]
+    )
+    
+    # Check authorization
+    result = authorizer.check_authorization(user, Operation.Read, "Subject:test")
+    
+    # Verify authorization was denied
+    assert result is False
+    
+    # Verify metrics were recorded
+    mock_counter.add.assert_called_with(1, {"result": "denied", "reason": "no_roles"})
+
+
+def test_oidc_authorizer_metrics_authorization_denied_no_matching_permission() -> None:
+    """Test that authorization denied (no matching permission) is recorded in metrics."""
+    config = Config()
+    
+    mock_meter = MagicMock()
+    mock_counter = MagicMock()
+    mock_histogram = MagicMock()
+    mock_meter.create_counter = MagicMock(return_value=mock_counter)
+    mock_meter.create_histogram = MagicMock(return_value=mock_histogram)
+    
+    metrics = OIDCAuthMetrics(meter=mock_meter)
+    authorizer = OIDCAuthorizer(config=config, metrics=metrics)
+    
+    # Set up role mappings
+    authorizer._oidc_role_mappings = {
+        "reader": ["read:Subject:allowed"]
+    }
+    
+    # Create user with reader role
+    user = User(
+        username="test-user",
+        algorithm=HashAlgorithm.SHA256,
+        salt="",
+        password_hash="",
+        roles=["reader"]
+    )
+    
+    # Check authorization for a different resource
+    result = authorizer.check_authorization(user, Operation.Read, "Subject:denied")
+    
+    # Verify authorization was denied
+    assert result is False
+    
+    # Verify metrics were recorded
+    mock_counter.add.assert_called_with(1, {"result": "denied", "reason": "no_matching_permission"})

@@ -23,6 +23,7 @@ from jwt.exceptions import (
 from karapace.core.config import Config, InvalidConfiguration
 from karapace.core.stats import StatsClient
 from karapace.core.utils import json_decode, json_encode
+from opentelemetry.metrics import Counter, Histogram, Meter
 from typing import Any, Protocol
 from typing_extensions import override, TypedDict
 from watchfiles import awatch, Change
@@ -40,6 +41,55 @@ import sys
 import time
 
 log = logging.getLogger(__name__)
+
+
+class OIDCAuthMetrics:
+    """Metrics for OIDC authentication and authorization operations.
+    
+    This class encapsulates all OIDC-related metrics using OpenTelemetry.
+    """
+    
+    def __init__(self, meter: Meter) -> None:
+        """Initialize OIDC authentication metrics.
+        
+        Args:
+            meter: OpenTelemetry meter instance for creating metrics
+        """
+        self._meter = meter
+        
+        # Token validation metrics
+        self.token_validation_total: Counter = self._meter.create_counter(
+            name="karapace_oidc_token_validation_total",
+            description="Total number of OIDC token validation attempts",
+            unit="1",
+        )
+        
+        self.token_validation_duration_seconds: Histogram = self._meter.create_histogram(
+            name="karapace_oidc_token_validation_duration_seconds",
+            description="Duration of OIDC token validation operations",
+            unit="s",
+        )
+        
+        # JWKS fetch metrics
+        self.jwks_fetch_total: Counter = self._meter.create_counter(
+            name="karapace_oidc_jwks_fetch_total",
+            description="Total number of JWKS fetch attempts",
+            unit="1",
+        )
+        
+        # JWKS cache metrics
+        self.jwks_cache_total: Counter = self._meter.create_counter(
+            name="karapace_oidc_jwks_cache_total",
+            description="Total number of JWKS cache lookups",
+            unit="1",
+        )
+        
+        # Authorization metrics
+        self.authorization_total: Counter = self._meter.create_counter(
+            name="karapace_oidc_authorization_total",
+            description="Total number of OIDC authorization checks",
+            unit="1",
+        )
 
 
 class AuthenticationError(Exception):
@@ -451,6 +501,7 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         config: Config,
         auth_file: str | None = None,
         *,
+        metrics: OIDCAuthMetrics | None = None,
         circuit_breaker_failure_threshold: int = 5,
         circuit_breaker_recovery_timeout: float = 60.0,
         circuit_breaker_success_threshold: int = 2,
@@ -460,12 +511,14 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         Args:
             config: Karapace configuration containing OIDC settings
             auth_file: Optional path to auth file containing OIDC role mappings
+            metrics: Optional OIDCAuthMetrics instance for recording metrics
             circuit_breaker_failure_threshold: Number of failures before opening circuit
             circuit_breaker_recovery_timeout: Time in seconds before attempting recovery
             circuit_breaker_success_threshold: Number of successes to close circuit
         """
         self.config = config
         self.auth_file = auth_file
+        self._metrics = metrics
         self._oidc_role_mappings: dict[str, list[str]] = {}
         self._http_authorizer: HTTPAuthorizer | None = None
         
@@ -571,6 +624,9 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
                 if response.status != 200:
                     error_msg = f"Failed to fetch JWKS: HTTP {response.status}"
                     log.error(error_msg)
+                    # Record fetch failure
+                    if self._metrics:
+                        self._metrics.jwks_fetch_total.add(1, {"result": "failure"})
                     raise ValueError(error_msg)
                 
                 jwks_data = await response.json()
@@ -583,14 +639,24 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
                 self._jwks_cache = jwks_data
                 self._jwks_cache_expiry = time.time() + ttl
                 
+                # Record successful fetch
+                if self._metrics:
+                    self._metrics.jwks_fetch_total.add(1, {"result": "success"})
+                
                 log.info("Successfully fetched JWKS, TTL: %d seconds", ttl)
                 return jwks_data
         
         except asyncio.TimeoutError:
             log.error("Timeout while fetching JWKS from %s", url)
+            # Record fetch failure
+            if self._metrics:
+                self._metrics.jwks_fetch_total.add(1, {"result": "failure"})
             raise
         except Exception as e:
             log.error("Error fetching JWKS from %s: %s", url, e)
+            # Record fetch failure (if not already recorded)
+            if self._metrics and not isinstance(e, ValueError):
+                self._metrics.jwks_fetch_total.add(1, {"result": "failure"})
             raise
     
     async def _get_jwks_with_single_flight(self) -> dict[str, Any]:
@@ -612,7 +678,14 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
             and self._jwks_cache_expiry is not None
             and time.time() < self._jwks_cache_expiry
         ):
+            # Record cache hit
+            if self._metrics:
+                self._metrics.jwks_cache_total.add(1, {"result": "hit"})
             return self._jwks_cache
+        
+        # Record cache miss
+        if self._metrics:
+            self._metrics.jwks_cache_total.add(1, {"result": "miss"})
         
         # Use lock to implement single-flight
         async with self._inflight_lock:
@@ -668,10 +741,15 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
             AuthenticationError: If token validation fails for any reason
         """
         token = password
+        start_time = time.time()
         
         # Validate JWKS cache is available
         if self._jwks_cache is None:
             log.error("JWKS cache is not available for token validation")
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "jwks_cache_unavailable"})
             raise AuthenticationError("JWKS cache is not available")
         
         try:
@@ -685,6 +763,10 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
             kid = header.get("kid")
             if not kid:
                 log.error("Token missing 'kid' (key ID) in header")
+                if self._metrics:
+                    duration = time.time() - start_time
+                    self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                    self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "missing_kid"})
                 raise AuthenticationError("Token missing key ID")
             
             # Get the signing key from JWKS
@@ -692,6 +774,10 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
                 signing_key = jwks[kid]
             except KeyError:
                 log.error("Token signed with unknown key ID: %s", kid)
+                if self._metrics:
+                    duration = time.time() - start_time
+                    self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                    self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "unknown_kid"})
                 raise AuthenticationError("Unknown signing key")
             
             # Decode and validate the token with all verifications
@@ -719,6 +805,10 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
             subject = decoded_token.get("sub")
             if not subject:
                 log.error("Token missing 'sub' (subject) claim")
+                if self._metrics:
+                    duration = time.time() - start_time
+                    self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                    self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "missing_subject"})
                 raise AuthenticationError("Token missing subject claim")
             
             # Extract roles from token using configured path
@@ -751,6 +841,13 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
             
             # Create and return User object with token claims and roles
             log.info("Successfully authenticated user: %s with %d roles", subject, len(roles))
+            
+            # Record successful validation
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "success"})
+                self._metrics.token_validation_total.add(1, {"result": "success"})
+            
             return User(
                 username=subject,
                 algorithm=HashAlgorithm.SHA256,
@@ -764,24 +861,52 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
             raise
         except InvalidSignatureError:
             log.error("Token has invalid signature")
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "invalid_signature"})
             raise AuthenticationError("Invalid token signature")
         except ExpiredSignatureError:
             log.error("Token has expired")
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "expired"})
             raise AuthenticationError("Token has expired")
         except InvalidIssuerError:
             log.error("Token has invalid issuer")
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "invalid_issuer"})
             raise AuthenticationError("Invalid token issuer")
         except InvalidAudienceError:
             log.error("Token has invalid audience")
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "invalid_audience"})
             raise AuthenticationError("Invalid token audience")
         except MissingRequiredClaimError as e:
             log.error("Token missing required claim: %s", e)
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "missing_claim"})
             raise AuthenticationError(f"Token missing required claim: {e}")
         except (DecodeError, InvalidTokenError) as e:
             log.error("Token decode error: %s", e)
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "decode_error"})
             raise AuthenticationError("Invalid token format")
         except Exception as e:
             log.error("Unexpected error during token validation: %s", e)
+            if self._metrics:
+                duration = time.time() - start_time
+                self._metrics.token_validation_duration_seconds.record(duration, {"result": "failure"})
+                self._metrics.token_validation_total.add(1, {"result": "failure", "failure_reason": "unexpected_error"})
             raise AuthenticationError("Token validation failed")
     
     def get_user(self, username: str) -> User | None:
@@ -820,6 +945,8 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         """
         if user is None:
             log.error("Authorization check failed: user is None")
+            if self._metrics:
+                self._metrics.authorization_total.add(1, {"result": "denied", "reason": "no_user"})
             return False
         
         # Refresh role mappings from HTTPAuthorizer if available
@@ -829,11 +956,15 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         # If no role mappings are configured, deny access
         if not self._oidc_role_mappings:
             log.error("Authorization check failed for user '%s': no OIDC role mappings configured", user.username)
+            if self._metrics:
+                self._metrics.authorization_total.add(1, {"result": "denied", "reason": "no_role_mappings"})
             return False
         
         # If user has no roles, deny access
         if not user.roles:
             log.error("Authorization check failed for user '%s': user has no roles", user.username)
+            if self._metrics:
+                self._metrics.authorization_total.add(1, {"result": "denied", "reason": "no_roles"})
             return False
         
         # Collect all permissions from user's roles
@@ -847,6 +978,8 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         # If user has no permissions after mapping, deny access
         if not user_permissions:
             log.error("Authorization check failed for user '%s': no permissions after role mapping", user.username)
+            if self._metrics:
+                self._metrics.authorization_total.add(1, {"result": "denied", "reason": "no_permissions"})
             return False
         
         # Check if any permission matches the requested operation and resource
@@ -887,6 +1020,8 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
                 if re.match(pattern, resource):
                     log.info("Authorization granted for user '%s': operation=%s, resource='%s', matched_permission='%s'",
                             user.username, operation.value, resource, permission)
+                    if self._metrics:
+                        self._metrics.authorization_total.add(1, {"result": "granted"})
                     return True
             except re.error as e:
                 log.error("Invalid resource pattern '%s' in permission '%s': %s", 
@@ -895,6 +1030,8 @@ class OIDCAuthorizer(AuthenticatorAndAuthorizer):
         
         log.error("Authorization denied for user '%s': operation=%s, resource='%s'", 
                  user.username, operation.value, resource)
+        if self._metrics:
+            self._metrics.authorization_total.add(1, {"result": "denied", "reason": "no_matching_permission"})
         return False
     
     def check_authorization_any(self, user: User | None, operation: Operation, resources: list[str]) -> bool:
