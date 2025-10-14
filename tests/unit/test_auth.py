@@ -15,9 +15,11 @@ from karapace.core.auth import (
     CircuitBreakerError,
     HashAlgorithm,
     HTTPAuthorizer,
+    NoAuthAndAuthz,
     OIDCAuthorizer,
     Operation,
     User,
+    get_authorizer,
     hash_password,
 )
 from karapace.core.config import Config, InvalidConfiguration
@@ -2416,3 +2418,95 @@ async def test_check_authorization_with_null_user() -> None:
     
     # Check authorization with None user (should fail)
     assert authorizer.check_authorization(None, Operation.Read, "Subject:test") is False
+
+
+def test_get_authorizer_returns_oidc_when_configured() -> None:
+    """Test that get_authorizer returns OIDCAuthorizer when JWKS endpoint is configured."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://issuer.example.com/jwks"
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump({"users": {}, "permissions": []}, f)
+        auth_file = f.name
+    
+    try:
+        http_authorizer = HTTPAuthorizer(auth_file=auth_file)
+        no_auth_authorizer = NoAuthAndAuthz()
+        oidc_authorizer = OIDCAuthorizer(config=config)
+        
+        result = get_authorizer(
+            config=config,
+            http_authorizer=http_authorizer,
+            no_auth_authorizer=no_auth_authorizer,
+            oidc_authorizer=oidc_authorizer,
+        )
+        
+        assert result is oidc_authorizer
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+def test_get_authorizer_returns_http_when_auth_file_configured() -> None:
+    """Test that get_authorizer returns HTTPAuthorizer when auth file is configured but not OIDC."""
+    config = Config()
+    config.registry_authfile = "tests/integration/config/karapace.auth.json"
+    
+    http_authorizer = HTTPAuthorizer(auth_file=config.registry_authfile)
+    no_auth_authorizer = NoAuthAndAuthz()
+    oidc_authorizer = OIDCAuthorizer(config=config)
+    
+    result = get_authorizer(
+        config=config,
+        http_authorizer=http_authorizer,
+        no_auth_authorizer=no_auth_authorizer,
+        oidc_authorizer=oidc_authorizer,
+    )
+    
+    assert result is http_authorizer
+
+
+def test_get_authorizer_returns_no_auth_when_nothing_configured() -> None:
+    """Test that get_authorizer returns NoAuthAndAuthz when neither OIDC nor auth file is configured."""
+    config = Config()
+    
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump({"users": {}, "permissions": []}, f)
+        auth_file = f.name
+    
+    try:
+        http_authorizer = HTTPAuthorizer(auth_file=auth_file)
+        no_auth_authorizer = NoAuthAndAuthz()
+        oidc_authorizer = OIDCAuthorizer(config=config)
+        
+        result = get_authorizer(
+            config=config,
+            http_authorizer=http_authorizer,
+            no_auth_authorizer=no_auth_authorizer,
+            oidc_authorizer=oidc_authorizer,
+        )
+        
+        assert result is no_auth_authorizer
+    finally:
+        import os
+        os.unlink(auth_file)
+
+
+def test_get_authorizer_oidc_takes_precedence_over_http() -> None:
+    """Test that OIDC authorizer takes precedence when both OIDC and auth file are configured."""
+    config = Config()
+    config.sasl_oauthbearer_jwks_endpoint_url = "https://issuer.example.com/jwks"
+    config.registry_authfile = "tests/integration/config/karapace.auth.json"
+    
+    http_authorizer = HTTPAuthorizer(auth_file=config.registry_authfile)
+    no_auth_authorizer = NoAuthAndAuthz()
+    oidc_authorizer = OIDCAuthorizer(config=config)
+    
+    result = get_authorizer(
+        config=config,
+        http_authorizer=http_authorizer,
+        no_auth_authorizer=no_auth_authorizer,
+        oidc_authorizer=oidc_authorizer,
+    )
+    
+    assert result is oidc_authorizer
