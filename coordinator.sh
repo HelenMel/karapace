@@ -12,6 +12,7 @@ set -euo pipefail
 DEFAULT_IMPLEMENTATION_MODEL="sonnet-4.5"
 DEFAULT_VALIDATION_MODEL="gpt-5"
 INTERACTIVE_MODE=false
+CONTINUE_MODE=false
 
 
 # --- Function to display usage ---
@@ -24,6 +25,7 @@ usage() {
    echo "Options:"
    echo "  --implementation-model <model_name>   Specify the AI model for implementation tasks (default: ${DEFAULT_IMPLEMENTATION_MODEL})."
    echo "  --validation-model <model_name>      Specify the AI model for validation and review tasks (default: ${DEFAULT_VALIDATION_MODEL})."
+   echo "  --continue                           Skip ISSUE file creation and jump straight to engineer agent and code reviewer."
    echo "  -i, --interactive                    Run in interactive mode (no timeout, TTY mode)."
    echo "  -h, --help                           Show this help message."
    exit 1

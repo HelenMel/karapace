@@ -1,0 +1,18 @@
+{
+    "users": [],
+    "permissions": [],
+    "oidc_role_mappings": [
+        {
+            "role": "roles/karapace.admin",
+            "permissions": ["read:*", "write:*", "admin:*"]
+        },
+        {
+            "role": "roles/karapace.writer",
+            "permissions": ["read:*", "write:*"]
+        },
+        {
+            "role": "roles/karapace.reader",
+            "permissions": ["read:*"]
+        }
+    ]
+}
