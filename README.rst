@@ -899,4 +899,30 @@ to them for pioneering the concept.
 Recent contributors are listed on the GitHub project page,
 https://github.com/Aiven-Open/karapace/graphs/contributors
 
+Task coordinator (Phase-based issue generation)
+----------------------------------------------
+
+The repository includes a coordinator that converts the master ``TASK.md`` into actionable issues and executes them with an engineer agent.
+
+Workflow overview:
+
+1. Phase 1 (Parser): A small Python utility parses ``TASK.md`` to locate the first step that still has incomplete quality gates.
+   - Module: ``karapace.devtools.parse_task``
+   - CLI: ``python -m karapace.devtools.parse_task_cli --task-file TASK.md --output-file .step.tmp``
+   - Output: prints the step number to stdout or ``ALL_COMPLETE`` if all steps are done; writes the step's full content to ``.step.tmp`` when ``--output-file`` is provided.
+
+2. Phase 2 (Issue generation): The coordinator feeds the extracted step content to the LLM to generate an issue file ``ISSUE_N.md`` in the expected format with sections ``# Task``, ``# Plan``, and ``# Quality Gates``.
+
+To run the coordinator:
+
+::
+
+   ./coordinator.sh --task-file TASK.md
+
+This will:
+
+- Use the parser to find the first incomplete step in ``TASK.md``
+- Ask the LLM to generate ``ISSUE_N.md`` (where N is the step number)
+- Hand off the issue to the engineer and reviewer loops
+
 Copyright ⓒ 2021 Aiven Ltd.
