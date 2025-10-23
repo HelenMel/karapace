@@ -7,6 +7,7 @@ from dependency_injector import containers, providers
 from karapace.core.auth import OIDCAuthMetrics
 from karapace.core.container import KarapaceContainer
 from karapace.core.instrumentation.meter import Meter
+from karapace.core.oidc_metrics import OIDCAuthMetrics
 from karapace.core.stats import StatsClient
 
 
